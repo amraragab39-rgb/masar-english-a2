@@ -1,15 +1,21 @@
 import { FormEvent, useEffect, useState } from 'react';
+import { User } from 'firebase/auth';
 import {
   CalendarCheck2,
   CheckCircle2,
   ClipboardCheck,
   Clock,
+  Cloud,
+  CloudOff,
   Eye,
   EyeOff,
   ExternalLink,
   GraduationCap,
   KeyRound,
   Loader2,
+  LogIn,
+  LogOut,
+  RefreshCw,
   ShieldCheck,
   Smartphone,
   Sparkles,
@@ -35,6 +41,8 @@ import {
 } from '../utils/levelSettings';
 import { getLastVerifiedTtsModel, speakEnglish, stopSpeaking } from '../utils/speech';
 import { maskApiKey } from '../utils/userGemini';
+import { SyncStatus } from '../utils/cloudSync';
+import { getUserDisplayLabel, getUserInitials } from '../utils/firebase';
 import { PWAInstallButton } from './PWAInstallControls';
 
 interface SettingsViewProps {
@@ -54,6 +62,14 @@ interface SettingsViewProps {
   onSaveUserApiKey: (key: string) => void;
   onRemoveUserApiKey: () => void;
   onOpenKeyPromptSheet: () => void;
+  authUser: User | null;
+  syncStatus: SyncStatus;
+  lastSyncedAt: number | null;
+  syncErrorAr: string | null;
+  onOpenAuthModal: () => void;
+  onSignOut: () => Promise<void>;
+  onRetrySyncNow: () => Promise<void>;
+  onDeleteCloudData: () => Promise<boolean>;
 }
 
 export function SettingsView({
@@ -73,14 +89,31 @@ export function SettingsView({
   onSaveUserApiKey,
   onRemoveUserApiKey,
   onOpenKeyPromptSheet,
+  authUser,
+  syncStatus,
+  lastSyncedAt,
+  syncErrorAr,
+  onOpenAuthModal,
+  onSignOut,
+  onRetrySyncNow,
+  onDeleteCloudData,
 }: SettingsViewProps) {
   const [draftKey, setDraftKey] = useState<string>(userApiKey ?? '');
   const [showKey, setShowKey] = useState<boolean>(false);
   const [previewVoice, setPreviewVoice] = useState<GeminiTtsVoice | null>(null);
   const [previewLoadingVoice, setPreviewLoadingVoice] = useState<GeminiTtsVoice | null>(null);
+  const [avatarFailed, setAvatarFailed] = useState(false);
+  const [isSigningOut, setIsSigningOut] = useState(false);
+  const [confirmDeleteCloud, setConfirmDeleteCloud] = useState(false);
+  const [isDeletingCloud, setIsDeletingCloud] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; tone: 'teal' | 'slate' | 'amber' } | null>(
     null
   );
+
+  useEffect(() => {
+    setAvatarFailed(false);
+    setConfirmDeleteCloud(false);
+  }, [authUser?.uid]);
 
   // Sync draft when userApiKey changes externally
   useEffect(() => {
@@ -155,16 +188,217 @@ export function SettingsView({
     });
   };
 
+  const lastSyncedLabel = lastSyncedAt
+    ? new Date(lastSyncedAt).toLocaleTimeString('ar-EG', {
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : null;
+
   return (
     <div className="mx-auto max-w-3xl space-y-6">
+      {/* Section 0: Account & Firebase Cloud Sync */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1.5 min-w-0 flex-1">
+            <p className="text-xs font-medium text-teal-700">الإعدادات</p>
+            <h1 className="text-2xl sm:text-3xl font-bold text-slate-900">
+              الحساب والمزامنة السحابية
+            </h1>
+            <p className="text-sm leading-relaxed text-slate-600">
+              {authUser
+                ? 'بياناتك التعليمية تتزامن تلقائياً مع حسابك لتكمل من أي جهاز.'
+                : 'التطبيق يعمل بالكامل في الوضع المحلي بدون حساب. سجّل الدخول اختيارياً لمزامنة محفوظاتك وتقدمك عبر أجهزتك.'}
+            </p>
+          </div>
+          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-teal-50 text-teal-700 border border-teal-100">
+            <Cloud className="w-6 h-6" />
+          </div>
+        </div>
+
+        {authUser ? (
+          <div className="space-y-4">
+            {/* Signed-in User Card + Sync Status */}
+            <div className="rounded-xl border border-teal-200 bg-teal-50/50 p-4 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3 min-w-0">
+                {authUser.photoURL && !avatarFailed ? (
+                  <img
+                    src={authUser.photoURL}
+                    alt={getUserDisplayLabel(authUser)}
+                    referrerPolicy="no-referrer"
+                    onError={() => setAvatarFailed(true)}
+                    className="h-12 w-12 rounded-full border border-teal-200 object-cover shrink-0 bg-white"
+                  />
+                ) : (
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-teal-700 text-sm font-bold text-white">
+                    {getUserInitials(authUser)}
+                  </div>
+                )}
+
+                <div className="min-w-0 space-y-0.5">
+                  <p className="text-sm sm:text-base font-bold text-slate-900 truncate">
+                    {getUserDisplayLabel(authUser)}
+                  </p>
+                  {authUser.email && (
+                    <p dir="ltr" className="text-xs text-slate-600 truncate text-right">
+                      {authUser.email}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Sync Status Indicator */}
+              <div className="flex items-center gap-2 shrink-0">
+                {syncStatus === 'syncing' ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-teal-200 bg-white px-3 py-1.5 text-xs font-semibold text-teal-800">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span>جارٍ المزامنة…</span>
+                  </span>
+                ) : syncStatus === 'error' ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-800">
+                    <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                    <span>تعذّرت المزامنة</span>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-teal-200 bg-white px-3 py-1.5 text-xs font-semibold text-teal-800">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                    <span>
+                      تمت المزامنة{lastSyncedLabel ? ` (${lastSyncedLabel})` : ''}
+                    </span>
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {syncStatus === 'error' && syncErrorAr && (
+              <div
+                role="alert"
+                className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-900"
+              >
+                {syncErrorAr}
+              </div>
+            )}
+
+            {/* Account Actions */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={syncStatus === 'syncing'}
+                  onClick={() => void onRetrySyncNow()}
+                  className="inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs sm:text-sm font-medium text-slate-700 hover:border-teal-300 hover:text-teal-800 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <RefreshCw className="w-4 h-4 shrink-0" />
+                  <span>{syncStatus === 'error' ? 'إعادة المزامنة' : 'مزامنة الآن'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isSigningOut}
+                  onClick={() => {
+                    setIsSigningOut(true);
+                    void onSignOut().finally(() => setIsSigningOut(false));
+                  }}
+                  className="inline-flex min-h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs sm:text-sm font-semibold text-slate-800 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-800 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {isSigningOut ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  ) : (
+                    <LogOut className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>تسجيل الخروج</span>
+                </button>
+              </div>
+
+              {!confirmDeleteCloud && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteCloud(true)}
+                  className="text-xs font-medium text-rose-700 hover:underline underline-offset-4 cursor-pointer whitespace-nowrap"
+                >
+                  حذف بيانات السحابة
+                </button>
+              )}
+            </div>
+
+            {confirmDeleteCloud && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50/70 p-4 space-y-3">
+                <p className="text-xs sm:text-sm leading-relaxed text-rose-950 font-medium">
+                  هل تريد حذف نسختك المحفوظة في السحابة وتسجيل الخروج؟ ستبقى بياناتك المحلية على هذا
+                  الجهاز كما هي بدون تغيير.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isDeletingCloud}
+                    onClick={() => {
+                      setIsDeletingCloud(true);
+                      void onDeleteCloudData().finally(() => {
+                        setIsDeletingCloud(false);
+                        setConfirmDeleteCloud(false);
+                      });
+                    }}
+                    className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-rose-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    {isDeletingCloud ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    ) : (
+                      <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>تأكيد حذف بيانات السحابة</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteCloud(false)}
+                    className="inline-flex min-h-9 items-center rounded-lg border border-slate-200 bg-white px-4 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    إلغاء
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="rounded-xl border border-slate-200 bg-[#FAFBFD] p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1 min-w-0 flex-1">
+              <p className="text-sm font-bold text-slate-900">الوضع المحلي مفعّل</p>
+              <p className="text-xs leading-relaxed text-slate-600">
+                سجّل الدخول بحساب Google أو بالبريد الإلكتروني لدمج بياناتك الحالية ورفعها بأمان إلى
+                السحابة دون فقدان أي عنصر.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenAuthModal}
+              className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-teal-600 px-5 py-2 text-sm font-semibold text-white hover:bg-teal-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <LogIn className="w-4 h-4 shrink-0" />
+              <span>تسجيل الدخول</span>
+            </button>
+          </div>
+        )}
+
+        {/* Short Arabic Cloud Privacy Note */}
+        <div className="rounded-xl border border-slate-200 bg-[#FAFBFD] p-4 flex items-start gap-3 text-xs sm:text-sm leading-relaxed text-slate-600">
+          <ShieldCheck className="w-5 h-5 text-teal-700 shrink-0 mt-0.5" />
+          <p>
+            <span className="font-bold text-slate-900">خصوصية السحابة: </span>
+            عند تسجيل الدخول يُحفظ في حسابك الخاص على Firebase فقط: البريد الإلكتروني، الاسم،
+            محفوظاتك وجدول المراجعة، نقاط الخبرة والتقدم، وإعدادات المستوى والخطة والصوت.{' '}
+            <span className="font-semibold text-slate-800">
+              مفتاح Gemini API الخاص بك لا يغادر جهازك أبداً ولا يُخزَّن في السحابة.
+            </span>
+          </p>
+        </div>
+      </section>
+
       {/* Section 1: Personal Study Plan (Goal + Daily Minutes) */}
       <section className="rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 space-y-6">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1.5">
-            <p className="text-xs font-medium text-teal-700">الإعدادات</p>
-            <h1 className="text-2xl sm:text-3xl font-bold text-slate-900">
+            <h2 className="text-xl sm:text-2xl font-bold text-slate-900">
               خطتي الدراسية
-            </h1>
+            </h2>
             <p className="text-sm leading-relaxed text-slate-600">
               اختر هدفك ووقتك اليومي لتحديث قائمة «خطتي اليوم» على الشاشة الرئيسية فوراً بما يناسب
               جدولك.

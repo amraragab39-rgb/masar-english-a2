@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CEFRLevel,
   DailyStudyMinutes,
@@ -34,6 +34,12 @@ import {
   getLocalDateKey,
   REVIEW_XP_PER_ITEM,
 } from '../utils/srs';
+import {
+  loadLocalSyncMeta,
+  LocalSyncMeta,
+  saveLocalSyncMeta,
+  SyncableLearningBundle,
+} from '../utils/cloudSync';
 
 const PROGRESS_STORAGE_KEY = 'masar_a2_progress_v1';
 const SAVED_STORAGE_KEY = 'masar_a2_saved_items_v1';
@@ -183,6 +189,21 @@ export function useLearningStore() {
   const [savedItems, setSavedItems] = useState<SavedItem[]>(loadSavedItems);
   const [userSettings, setUserSettings] = useState<UserSettings>(loadUserSettings);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [syncMeta, setSyncMeta] = useState<LocalSyncMeta>(loadLocalSyncMeta);
+
+  // Refs to skip bumping local mutation timestamps on initial mount or when applying cloud data
+  const didMountProgressRef = useRef(false);
+  const didMountSavedRef = useRef(false);
+  const didMountSettingsRef = useRef(false);
+  const skipNextProgressBumpRef = useRef(false);
+  const skipNextSavedBumpRef = useRef(false);
+  const skipNextSettingsBumpRef = useRef(false);
+  const latestSavedRef = useRef(savedItems);
+  latestSavedRef.current = savedItems;
+  const latestProgressRef = useRef(progress);
+  latestProgressRef.current = progress;
+  const latestSettingsRef = useRef(userSettings);
+  latestSettingsRef.current = userSettings;
 
   const showToast = useCallback((text: string, tone: ToastMessage['tone'] = 'teal') => {
     const id = Date.now();
@@ -198,11 +219,24 @@ export function useLearningStore() {
   }, [toast]);
 
   useEffect(() => {
+    saveLocalSyncMeta(syncMeta);
+  }, [syncMeta]);
+
+  useEffect(() => {
     try {
       window.localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(progress));
     } catch {
       // Ignore storage quota errors gracefully
     }
+    if (!didMountProgressRef.current) {
+      didMountProgressRef.current = true;
+      return;
+    }
+    if (skipNextProgressBumpRef.current) {
+      skipNextProgressBumpRef.current = false;
+      return;
+    }
+    setSyncMeta((prev) => ({ ...prev, progressUpdatedAt: Date.now() }));
   }, [progress]);
 
   useEffect(() => {
@@ -211,11 +245,52 @@ export function useLearningStore() {
     } catch {
       // Ignore storage quota errors gracefully
     }
+    if (!didMountSavedRef.current) {
+      didMountSavedRef.current = true;
+      return;
+    }
+    if (skipNextSavedBumpRef.current) {
+      skipNextSavedBumpRef.current = false;
+      return;
+    }
+    setSyncMeta((prev) => ({ ...prev, savedItemsUpdatedAt: Date.now() }));
   }, [savedItems]);
 
   useEffect(() => {
     saveUserSettings(userSettings);
+    if (!didMountSettingsRef.current) {
+      didMountSettingsRef.current = true;
+      return;
+    }
+    if (skipNextSettingsBumpRef.current) {
+      skipNextSettingsBumpRef.current = false;
+      return;
+    }
+    setSyncMeta((prev) => ({ ...prev, settingsUpdatedAt: Date.now() }));
   }, [userSettings]);
+
+  const hydrateFromCloud = useCallback(
+    (bundle: SyncableLearningBundle, nextMeta: LocalSyncMeta) => {
+      if (bundle.savedItems !== latestSavedRef.current) {
+        skipNextSavedBumpRef.current = true;
+        setSavedItems(bundle.savedItems);
+      }
+      if (bundle.progress !== latestProgressRef.current) {
+        skipNextProgressBumpRef.current = true;
+        setProgress(bundle.progress);
+      }
+      if (bundle.settings !== latestSettingsRef.current) {
+        skipNextSettingsBumpRef.current = true;
+        setUserSettings(bundle.settings);
+      }
+      setSyncMeta(nextMeta);
+    },
+    []
+  );
+
+  const updateSyncMeta = useCallback((nextMeta: LocalSyncMeta) => {
+    setSyncMeta(nextMeta);
+  }, []);
 
   const setLearnerLevel = useCallback(
     (level: CEFRLevel, silent?: boolean) => {
@@ -726,5 +801,9 @@ export function useLearningStore() {
     addCustomItem,
     removeSavedItem,
     reviewSavedItem,
+    syncMeta,
+    hydrateFromCloud,
+    updateSyncMeta,
+    showToast,
   };
 }

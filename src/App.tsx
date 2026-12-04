@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
@@ -6,8 +6,13 @@ import {
   CalendarClock,
   CheckCircle2,
   ClipboardCheck,
+  Cloud,
+  CloudOff,
   FileAudio,
   Flame,
+  Loader2,
+  LogIn,
+  LogOut,
   MessageSquare,
   Plus,
   Settings,
@@ -31,7 +36,10 @@ import { ConversationCoachView } from './components/ConversationCoachView';
 import { SettingsView } from './components/SettingsView';
 import { StudyPlanSection } from './components/StudyPlanSection';
 import { GeminiKeyPromptModal } from './components/GeminiKeyPromptModal';
+import { AuthModal } from './components/AuthModal';
 import { OfflineBanner, PWAInstallButton } from './components/PWAInstallControls';
+import { useCloudAuthSync } from './hooks/useCloudAuthSync';
+import { getUserDisplayLabel, getUserInitials } from './utils/firebase';
 import {
   dismissTtsFallbackNotice,
   stopSpeaking,
@@ -73,7 +81,53 @@ export default function App() {
   const [userApiKey, setUserApiKey] = useState<string | null>(() => getUserGeminiApiKey());
   const [isKeyPromptOpen, setIsKeyPromptOpen] = useState(false);
   const [keyPromptHint, setKeyPromptHint] = useState<string | null>(null);
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+  const [isAccountMenuOpen, setIsAccountMenuOpen] = useState(false);
+  const [headerAvatarFailed, setHeaderAvatarFailed] = useState(false);
   const [ttsFallbackNotice, setTtsFallbackNotice] = useState<string | null>(null);
+  const accountMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const syncBundle = useMemo(
+    () => ({
+      savedItems: store.savedItems,
+      progress: store.progress,
+      settings: store.userSettings,
+    }),
+    [store.savedItems, store.progress, store.userSettings]
+  );
+
+  const cloudAuth = useCloudAuthSync({
+    bundle: syncBundle,
+    syncMeta: store.syncMeta,
+    onHydrateFromCloud: store.hydrateFromCloud,
+    onUpdateSyncMeta: store.updateSyncMeta,
+    onNotify: store.showToast,
+  });
+
+  useEffect(() => {
+    setHeaderAvatarFailed(false);
+    if (!cloudAuth.user) {
+      setIsAccountMenuOpen(false);
+    }
+  }, [cloudAuth.user]);
+
+  useEffect(() => {
+    if (!isAccountMenuOpen) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (accountMenuRef.current && !accountMenuRef.current.contains(event.target as Node)) {
+        setIsAccountMenuOpen(false);
+      }
+    };
+    const handleEsc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIsAccountMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [isAccountMenuOpen]);
 
   useEffect(() => {
     return subscribeTtsFallbackNotice(setTtsFallbackNotice);
@@ -305,9 +359,134 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: Install Prompt + Settings Gear + Primary CTA */}
-          <div className="flex items-center gap-2 shrink-0">
+          {/* Zone 3: Install Prompt + Account/Sync + Settings + Primary CTA */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <PWAInstallButton variant="header" />
+
+            {cloudAuth.user ? (
+              <div ref={accountMenuRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setIsAccountMenuOpen((prev) => !prev)}
+                  aria-expanded={isAccountMenuOpen}
+                  aria-haspopup="menu"
+                  title={getUserDisplayLabel(cloudAuth.user)}
+                  className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2 sm:px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:border-teal-300 hover:text-slate-900 transition-colors cursor-pointer shrink-0"
+                >
+                  {cloudAuth.user.photoURL && !headerAvatarFailed ? (
+                    <img
+                      src={cloudAuth.user.photoURL}
+                      alt={getUserDisplayLabel(cloudAuth.user)}
+                      referrerPolicy="no-referrer"
+                      onError={() => setHeaderAvatarFailed(true)}
+                      className="h-6 w-6 rounded-full object-cover shrink-0 border border-slate-200"
+                    />
+                  ) : (
+                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-teal-700 text-[10px] font-bold text-white">
+                      {getUserInitials(cloudAuth.user)}
+                    </span>
+                  )}
+                  <span className="hidden sm:inline max-w-[84px] truncate font-semibold text-slate-800">
+                    {getUserDisplayLabel(cloudAuth.user)}
+                  </span>
+                  {cloudAuth.syncStatus === 'syncing' ? (
+                    <Loader2
+                      className="w-3.5 h-3.5 animate-spin text-teal-600 shrink-0"
+                      aria-label="جارٍ المزامنة"
+                    />
+                  ) : cloudAuth.syncStatus === 'error' ? (
+                    <CloudOff
+                      className="w-3.5 h-3.5 text-rose-600 shrink-0"
+                      aria-label="تعذّرت المزامنة"
+                    />
+                  ) : (
+                    <Cloud
+                      className="w-3.5 h-3.5 text-teal-600 shrink-0"
+                      aria-label="تمت المزامنة"
+                    />
+                  )}
+                </button>
+
+                {isAccountMenuOpen && (
+                  <div
+                    role="menu"
+                    className="absolute left-0 mt-2 w-64 max-w-[calc(100vw-2rem)] rounded-2xl border border-slate-200 bg-white p-3.5 shadow-lg space-y-3 z-50"
+                  >
+                    <div className="space-y-0.5 border-b border-slate-100 pb-2.5">
+                      <p className="text-sm font-bold text-slate-900 truncate">
+                        {getUserDisplayLabel(cloudAuth.user)}
+                      </p>
+                      {cloudAuth.user.email && (
+                        <p dir="ltr" className="text-xs text-slate-500 truncate text-right">
+                          {cloudAuth.user.email}
+                        </p>
+                      )}
+                      <div className="pt-1.5 flex items-center gap-1.5 text-xs font-medium">
+                        {cloudAuth.syncStatus === 'syncing' ? (
+                          <span className="inline-flex items-center gap-1 text-teal-700">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            <span>جارٍ المزامنة…</span>
+                          </span>
+                        ) : cloudAuth.syncStatus === 'error' ? (
+                          <button
+                            type="button"
+                            onClick={() => void cloudAuth.retrySyncNow()}
+                            className="inline-flex items-center gap-1 text-rose-700 hover:underline cursor-pointer"
+                          >
+                            <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                            <span>تعذّرت المزامنة — إعادة المحاولة</span>
+                          </button>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-teal-700">
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>تمت المزامنة</span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col gap-1">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setIsAccountMenuOpen(false);
+                          navigateTo('settings');
+                        }}
+                        className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer text-right"
+                      >
+                        <Settings className="w-4 h-4 text-slate-500 shrink-0" />
+                        <span>إعدادات الحساب والمزامنة</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setIsAccountMenuOpen(false);
+                          void cloudAuth.signOut();
+                        }}
+                        className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 cursor-pointer text-right"
+                      >
+                        <LogOut className="w-4 h-4 shrink-0" />
+                        <span>تسجيل الخروج</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setIsAuthModalOpen(true)}
+                aria-label="تسجيل الدخول"
+                title="تسجيل الدخول ومزامنة تقدمك"
+                className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 sm:px-3 py-2 text-xs sm:text-sm font-medium text-slate-700 hover:border-teal-300 hover:text-teal-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <LogIn className="w-4 h-4 text-teal-700 shrink-0" />
+                <span className="hidden sm:inline">تسجيل الدخول</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -321,11 +500,11 @@ export default function App() {
               }`}
             >
               <Settings className="w-4 h-4 shrink-0" />
-              <span className="hidden lg:inline">الإعدادات</span>
+              <span className="hidden xl:inline">الإعدادات</span>
               {userApiKey && (
                 <span
                   className="h-2 w-2 rounded-full bg-teal-600 shrink-0"
-                  title="بتستخدم مفتاحك الخاص"
+                  title="مفتاح Gemini الخاص مفعّل"
                   aria-hidden="true"
                 />
               )}
@@ -334,9 +513,9 @@ export default function App() {
             <button
               type="button"
               onClick={() => setIsAddModalOpen(true)}
-              className="inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-teal-600 px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium text-white hover:bg-teal-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-teal-600 px-3 sm:px-4 py-2 text-xs sm:text-sm font-medium text-white hover:bg-teal-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Plus className="w-4 h-4" />
+              <Plus className="w-4 h-4 shrink-0" />
               <span>إضافة كلمة</span>
             </button>
           </div>
@@ -874,6 +1053,14 @@ export default function App() {
                 'أضف مفتاح Gemini المجاني الخاص بك لتفعيل جميع مميزات الذكاء الاصطناعي وصوت Gemini شبه البشري.'
               )
             }
+            authUser={cloudAuth.user}
+            syncStatus={cloudAuth.syncStatus}
+            lastSyncedAt={cloudAuth.lastSyncedAt}
+            syncErrorAr={cloudAuth.syncErrorAr}
+            onOpenAuthModal={() => setIsAuthModalOpen(true)}
+            onSignOut={cloudAuth.signOut}
+            onRetrySyncNow={cloudAuth.retrySyncNow}
+            onDeleteCloudData={cloudAuth.deleteMyCloudData}
           />
         ) : (
           <ProgressView
@@ -994,6 +1181,15 @@ export default function App() {
           handleSaveUserApiKey(rawKey);
           setIsKeyPromptOpen(false);
         }}
+      />
+
+      {/* Google & Email/Password Auth Modal */}
+      <AuthModal
+        isOpen={isAuthModalOpen}
+        onClose={() => setIsAuthModalOpen(false)}
+        onSignInGoogle={cloudAuth.signInGoogle}
+        onSignInEmail={cloudAuth.signInWithEmailPassword}
+        onCreateAccount={cloudAuth.createAccountWithEmailPassword}
       />
 
       {/* Subtle Offline Indicator */}
