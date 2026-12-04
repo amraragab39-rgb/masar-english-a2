@@ -1,6 +1,5 @@
-import 'dotenv/config';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -442,8 +441,71 @@ async function inspectAndFetchYouTubeCaptions(videoId: string): Promise<{
   };
 }
 
+// --- Per-IP In-Memory Rate Limiter (YouTube Caption Relay ONLY) ---
+const YOUTUBE_RATE_LIMIT_MAX_REQUESTS = 30;
+const YOUTUBE_RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+const YOUTUBE_RATE_LIMIT_PRUNE_INTERVAL_MS = 60 * 1000;
+const YOUTUBE_RATE_LIMIT_MAX_KEYS = 5000;
+
+const youtubeRateLimitStore = new Map<string, number[]>();
+let lastYoutubeRateLimitPruneAt = 0;
+
+function pruneYoutubeRateLimitStore(now: number): void {
+  const cutoff = now - YOUTUBE_RATE_LIMIT_WINDOW_MS;
+  for (const [ip, timestamps] of youtubeRateLimitStore.entries()) {
+    const recent = timestamps.filter((ts) => ts > cutoff);
+    if (recent.length === 0) {
+      youtubeRateLimitStore.delete(ip);
+    } else if (recent.length !== timestamps.length) {
+      youtubeRateLimitStore.set(ip, recent);
+    }
+  }
+  // Safety cap so memory never grows unboundedly even under distributed traffic
+  while (youtubeRateLimitStore.size > YOUTUBE_RATE_LIMIT_MAX_KEYS) {
+    const oldestKey = youtubeRateLimitStore.keys().next().value;
+    if (oldestKey === undefined) break;
+    youtubeRateLimitStore.delete(oldestKey);
+  }
+  lastYoutubeRateLimitPruneAt = now;
+}
+
+function youtubeRelayRateLimiter(req: Request, res: Response, next: NextFunction): void {
+  const now = Date.now();
+  if (
+    now - lastYoutubeRateLimitPruneAt >= YOUTUBE_RATE_LIMIT_PRUNE_INTERVAL_MS ||
+    youtubeRateLimitStore.size > YOUTUBE_RATE_LIMIT_MAX_KEYS
+  ) {
+    pruneYoutubeRateLimitStore(now);
+  }
+
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  const cutoff = now - YOUTUBE_RATE_LIMIT_WINDOW_MS;
+  const existing = youtubeRateLimitStore.get(clientIp);
+  const recent = existing ? existing.filter((ts) => ts > cutoff) : [];
+
+  if (recent.length >= YOUTUBE_RATE_LIMIT_MAX_REQUESTS) {
+    youtubeRateLimitStore.set(clientIp, recent);
+    const oldestInWindow = recent[0] ?? now;
+    const retryAfterSec = Math.max(
+      1,
+      Math.ceil((oldestInWindow + YOUTUBE_RATE_LIMIT_WINDOW_MS - now) / 1000)
+    );
+    res.setHeader('Retry-After', String(retryAfterSec));
+    res.status(429).json({
+      errorCode: 'RATE_LIMITED',
+      error: 'طلبات كثيرة جدًا — انتظر قليلًا وحاول مرة أخرى',
+    });
+    return;
+  }
+
+  recent.push(now);
+  youtubeRateLimitStore.set(clientIp, recent);
+  next();
+}
+
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '25mb' }));
 
   // --- Disabled Server AI Endpoints (BYOK-only defense in depth: never consume server GEMINI_API_KEY) ---
@@ -460,7 +522,7 @@ async function startServer() {
   // --- YouTube Public Caption-Fetch Relay Endpoints (NO AI key used) ---
 
   // Step 1 of chunked YouTube transcription: inspect video, fetch public manual/auto captions or build full time-window plan for client BYOK processing
-  app.post('/api/youtube/prepare', async (req: Request, res: Response) => {
+  app.post('/api/youtube/prepare', youtubeRelayRateLimiter, async (req: Request, res: Response) => {
     const body = req.body as { url?: unknown; clientHasGeminiKey?: unknown };
     if (typeof body?.url !== 'string' || !body.url.trim()) {
       res.status(400).json({
@@ -623,7 +685,7 @@ async function startServer() {
   });
 
   // Pure public caption-fetch endpoint (no AI / no Gemini key)
-  app.post('/api/youtube/transcript', async (req: Request, res: Response) => {
+  app.post('/api/youtube/transcript', youtubeRelayRateLimiter, async (req: Request, res: Response) => {
     const body = req.body as { url?: unknown };
     if (typeof body?.url !== 'string' || !body.url.trim()) {
       res.status(400).json({
