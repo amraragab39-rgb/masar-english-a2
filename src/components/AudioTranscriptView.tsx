@@ -7,6 +7,7 @@ import {
   Edit3,
   FileAudio,
   Info,
+  KeyRound,
   Languages,
   Link2,
   Loader2,
@@ -57,6 +58,7 @@ const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
 
 interface AudioTranscriptViewProps {
   userApiKey: string | null;
+  onRequestApiKey: (hint?: string) => void;
   isItemSaved: (english: string) => boolean;
   onToggleSave: (candidate: SaveCandidate) => void;
   onAwardXp: (amount: number, exerciseId?: string) => void;
@@ -180,15 +182,15 @@ function appendDeduplicatedSentences(
 
 export function AudioTranscriptView({
   userApiKey,
+  onRequestApiKey,
   isItemSaved,
   onToggleSave,
   onAwardXp,
   onOpenSettings,
 }: AudioTranscriptViewProps) {
-  // Server status + user-key override
-  const [serverGeminiAvailable, setServerGeminiAvailable] = useState<boolean | null>(null);
+  // BYOK-only: Gemini AI runs exclusively via the visitor's own browser-stored key
   const [activeGeminiModel, setActiveGeminiModel] = useState<string | null>(null);
-  const geminiAvailable: boolean | null = userApiKey ? true : serverGeminiAvailable;
+  const geminiAvailable = Boolean(userApiKey);
 
   // Active audio media state (in-memory for current uploaded/recorded clip)
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
@@ -301,28 +303,6 @@ export function AudioTranscriptView({
   const webSpeechRecordedBlobRef = useRef<{ blob: Blob; mime: string; label: string } | null>(null);
 
   const browserSpeechSupported = isSpeechRecognitionSupported();
-
-  // Check Gemini server availability on mount
-  useEffect(() => {
-    let cancelled = false;
-    fetch('/api/transcribe/status')
-      .then((res) => (res.ok ? res.json() : Promise.reject()))
-      .then((data: { geminiAvailable?: boolean; model?: string | null }) => {
-        if (!cancelled) {
-          setServerGeminiAvailable(Boolean(data.geminiAvailable));
-          setActiveGeminiModel(data.model ?? null);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setServerGeminiAvailable(false);
-          setActiveGeminiModel(null);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   // Persist transcript history
   useEffect(() => {
@@ -531,13 +511,20 @@ export function AudioTranscriptView({
     title: string,
     source: 'upload' | 'record'
   ) => {
+    if (!userApiKey) {
+      onRequestApiKey(
+        'لتفريغ الملفات والتسجيلات الصوتية بالذكاء الاصطناعي وترجمتها تلقائياً، أضف مفتاح Gemini المجاني الخاص بك.'
+      );
+      return;
+    }
+
     setIsTranscribing(true);
     setErrorMessage(null);
     setErrorDetails(null);
     setStatusMessage('جارٍ تحويل الصوت إلى نص إنجليزي وترجمة الجمل… قد يستغرق ذلك بضع ثوانٍ.');
     setIsEditingTranscript(false);
 
-    // Show patient automatic-retry status while the server retries or switches to a fallback model
+    // Show patient automatic-retry status while retrying or switching to a fallback model
     const slowTimer1 = window.setTimeout(() => {
       if (isMountedRef.current) {
         setStatusMessage('الخادم مضغوط، بنعيد المحاولة تلقائيًا... يرجى الانتظار لحظات.');
@@ -551,58 +538,16 @@ export function AudioTranscriptView({
 
     try {
       const base64 = await blobToBase64(blob);
-      let payload: {
-        sentences?: { english: string; arabic?: string }[];
-        transcript?: string;
-        model?: string;
-        error?: string;
-        details?: string;
-        errorCode?: string;
-      } | null = null;
-
-      if (userApiKey) {
-        payload = await callUserGeminiTranscribeAudio(
-          userApiKey,
-          {
-            audioBase64: base64,
-            mimeType: mime,
-          },
-          (msg) => {
-            if (isMountedRef.current) setStatusMessage(msg);
-          }
-        );
-      } else {
-        const response = await fetch('/api/transcribe', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            audioBase64: base64,
-            mimeType: mime,
-            fileName: title,
-          }),
-        });
-
-        const contentType = response.headers.get('content-type') ?? '';
-        const isJson = contentType.includes('application/json');
-        payload = (
-          isJson ? await response.json().catch(() => null) : null
-        ) as typeof payload;
-
-        if (!response.ok || !payload) {
-          if (payload?.errorCode === 'GEMINI_KEY_MISSING') {
-            setServerGeminiAvailable(false);
-          }
-          if (payload?.details) {
-            setErrorDetails(payload.details);
-          } else if (!isJson) {
-            setErrorDetails(`Unexpected non-JSON response (HTTP ${response.status}).`);
-          }
-          throw new Error(
-            payload?.error ||
-              `تعذّر تفريغ المقطع الصوتي عبر الخادم (HTTP ${response.status}). يمكنك إعادة المحاولة أو استخدام التفريغ الفوري بالمتصفح أو تعديل النص يدوياً.`
-          );
+      const payload = await callUserGeminiTranscribeAudio(
+        userApiKey,
+        {
+          audioBase64: base64,
+          mimeType: mime,
+        },
+        (msg) => {
+          if (isMountedRef.current) setStatusMessage(msg);
         }
-      }
+      );
 
       if (payload.model) {
         setActiveGeminiModel(payload.model);
@@ -705,11 +650,14 @@ export function AudioTranscriptView({
     const mime = inferAudioMime(file);
     applyNewAudioBlob(file, file.name, mime);
 
-    if (geminiAvailable !== false) {
+    if (userApiKey) {
       void transcribeWithGemini(file, mime, file.name, 'upload');
     } else {
+      onRequestApiKey(
+        'لتفريغ الملف الصوتي تلقائياً بالذكاء الاصطناعي وترجمته للعربية، أضف مفتاح Gemini المجاني الخاص بك.'
+      );
       setErrorMessage(
-        'تم تحميل الملف الصوتي ويمكنك تشغيله هنا، لكن التفريغ التلقائي للملفات يتطلب تفعيل GEMINI_API_KEY على الخادم. يمكنك استخدام «الإملاء المباشر بالميكروفون» أو كتابة/تعديل النص يدوياً أدناه.'
+        'تم تحميل الملف الصوتي ويمكنك تشغيله هنا. لتفريغه تلقائياً، أضف مفتاح Gemini المجاني الخاص بك ثم اضغط «تفريغ بـ Gemini»، أو اكتب النص يدوياً أدناه.'
       );
       const recordId = `rec-${Date.now()}`;
       setActiveRecordId(recordId);
@@ -1144,7 +1092,11 @@ export function AudioTranscriptView({
   };
 
   const handleTranslateAllWithGemini = async () => {
-    if (!geminiAvailable || sentences.length === 0) return;
+    if (sentences.length === 0) return;
+    if (!userApiKey) {
+      onRequestApiKey('لترجمة الجمل إلى العربية تلقائياً، أضف مفتاح Gemini المجاني الخاص بك.');
+      return;
+    }
     setIsTranslating(true);
     setTranslatingNotice('جارٍ ترجمة الجمل إلى العربية...');
     setErrorMessage(null);
@@ -1165,29 +1117,14 @@ export function AudioTranscriptView({
       for (let start = 0; start < untranslatedIndices.length; start += BATCH_SIZE) {
         const batchIndices = untranslatedIndices.slice(start, start + BATCH_SIZE);
         const batchTexts = batchIndices.map((idx) => merged[idx].english);
-        let translations: string[] | undefined;
-
-        if (userApiKey) {
-          const directRes = await callUserGeminiTranslateSentences(
-            userApiKey,
-            batchTexts,
-            (msg) => {
-              if (isMountedRef.current) setTranslatingNotice(msg);
-            }
-          );
-          translations = directRes.translations;
-        } else {
-          const res = await fetch('/api/translate-sentences', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sentences: batchTexts }),
-          });
-          const data = (await res.json()) as { translations?: string[]; error?: string };
-          if (!res.ok || !Array.isArray(data.translations)) {
-            throw new Error(data.error || 'تعذّر توليد الترجمة العربية حالياً.');
+        const directRes = await callUserGeminiTranslateSentences(
+          userApiKey,
+          batchTexts,
+          (msg) => {
+            if (isMountedRef.current) setTranslatingNotice(msg);
           }
-          translations = data.translations;
-        }
+        );
+        const translations = directRes.translations;
 
         batchIndices.forEach((sentenceIdx, pos) => {
           const translated = translations?.[pos]?.trim();
@@ -1294,6 +1231,15 @@ export function AudioTranscriptView({
     model?: string;
     reachedVideoEnd?: boolean;
   }> => {
+    if (!userApiKey) {
+      onRequestApiKey(
+        'لتفريغ وترجمة فيديو يوتيوب بالذكاء الاصطناعي، أضف مفتاح Gemini المجاني الخاص بك.'
+      );
+      throw new Error(
+        'لتفريغ وترجمة أجزاء هذا الفيديو بالذكاء الاصطناعي، أضف مفتاح Gemini المجاني الخاص بك.'
+      );
+    }
+
     setYoutubeRetryNotice(null);
     const slowTimer = window.setTimeout(() => {
       if (isMountedRef.current) {
@@ -1302,35 +1248,9 @@ export function AudioTranscriptView({
     }, 6000);
 
     try {
-      if (userApiKey) {
-        return await callUserGeminiYoutubeChunk(userApiKey, body, (msg) => {
-          if (isMountedRef.current) setYoutubeRetryNotice(msg);
-        });
-      }
-
-      const res = await fetch('/api/youtube/transcript-chunk', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+      return await callUserGeminiYoutubeChunk(userApiKey, body, (msg) => {
+        if (isMountedRef.current) setYoutubeRetryNotice(msg);
       });
-      const contentType = res.headers.get('content-type') ?? '';
-      const isJson = contentType.includes('application/json');
-      const payload = (isJson ? await res.json().catch(() => null) : null) as {
-        sentences?: { english: string; arabic?: string }[];
-        model?: string;
-        reachedVideoEnd?: boolean;
-        error?: string;
-        details?: string;
-      } | null;
-
-      if (!res.ok || !payload) {
-        throw new Error(payload?.error || `فشل تفريغ الجزء (HTTP ${res.status})`);
-      }
-      return {
-        sentences: Array.isArray(payload.sentences) ? payload.sentences : [],
-        model: payload.model,
-        reachedVideoEnd: Boolean(payload.reachedVideoEnd),
-      };
     } finally {
       window.clearTimeout(slowTimer);
       if (isMountedRef.current) {
@@ -1723,35 +1643,17 @@ export function AudioTranscriptView({
     setIsProcessingPaste(true);
     const arabicList: string[] = split.map(() => '');
 
-    if (geminiAvailable) {
+    if (userApiKey) {
       const BATCH_SIZE = 45;
       for (let start = 0; start < split.length; start += BATCH_SIZE) {
         try {
           const batch = split.slice(start, start + BATCH_SIZE);
-          if (userApiKey) {
-            const directRes = await callUserGeminiTranslateSentences(userApiKey, batch);
-            directRes.translations.forEach((tr, idx) => {
-              if (typeof tr === 'string' && tr.trim()) {
-                arabicList[start + idx] = tr.trim();
-              }
-            });
-          } else {
-            const res = await fetch('/api/translate-sentences', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ sentences: batch }),
-            });
-            if (res.ok) {
-              const data = (await res.json()) as { translations?: string[] };
-              if (Array.isArray(data.translations)) {
-                data.translations.forEach((tr, idx) => {
-                  if (typeof tr === 'string' && tr.trim()) {
-                    arabicList[start + idx] = tr.trim();
-                  }
-                });
-              }
+          const directRes = await callUserGeminiTranslateSentences(userApiKey, batch);
+          directRes.translations.forEach((tr, idx) => {
+            if (typeof tr === 'string' && tr.trim()) {
+              arabicList[start + idx] = tr.trim();
             }
-          }
+          });
         } catch {
           // Proceed cleanly without blocking if a translation batch fails
         }
@@ -1870,36 +1772,48 @@ export function AudioTranscriptView({
         <>
           {/* Clear Transcription Engine Transparency Notice */}
           <div className="flex flex-wrap items-start justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 text-sm text-slate-700">
-            <div className="flex items-start gap-3">
-              <Info className="w-5 h-5 text-teal-700 shrink-0 mt-0.5" />
-              <div className="space-y-1">
+            <div className="flex items-start gap-3 min-w-0 flex-1">
+              {userApiKey ? (
+                <Info className="w-5 h-5 text-teal-700 shrink-0 mt-0.5" />
+              ) : (
+                <KeyRound className="w-5 h-5 text-teal-700 shrink-0 mt-0.5" />
+              )}
+              <div className="space-y-1 min-w-0">
                 <p className="font-semibold text-slate-900">
                   {userApiKey
-                    ? 'التفريغ الصوتي الذكي (Gemini AI) جاهز — بتستخدم مفتاحك الخاص'
-                    : geminiAvailable === null
-                      ? 'جارٍ التحقق من محرك التفريغ الصوتي...'
-                      : geminiAvailable
-                        ? 'التفريغ الصوتي الذكي (Gemini AI) جاهز — بتستخدم مفتاح التطبيق'
-                        : 'وضع التفريغ عبر المتصفح (Web Speech API)'}
+                    ? `التفريغ الصوتي الذكي (Gemini AI) جاهز — مفتاحك الخاص مفعّل${activeGeminiModel ? ` (${activeGeminiModel})` : ''}`
+                    : 'فعّل التفريغ الصوتي الذكي بمفتاح Gemini المجاني'}
                 </p>
                 <p className="text-xs leading-relaxed text-slate-600">
                   {userApiKey
-                    ? 'تُرسل طلبات تفريغ الصوت وترجمة يوتيوب مباشرة إلى Google Gemini باستخدام مفتاحك المحفوظ محلياً على جهازك.'
-                    : geminiAvailable === null
-                      ? 'يتم الاتصال بالخادم للتحقق من جاهزية خدمة Gemini لتفريغ الملفات الصوتية.'
-                      : geminiAvailable
-                        ? `يتم تفريغ الملفات الصوتية المرفوعة (MP3 / WAV / M4A) والتسجيلات عبر Gemini${activeGeminiModel ? ` (${activeGeminiModel})` : ''} وترجمتها للعربية تلقائياً. ويتوفر أيضاً خيار الإملاء المباشر بالمتصفح.`
-                        : 'مفتاح GEMINI_API_KEY غير مضاف على الخادم حالياً؛ يمكنك استخدام التفريغ الفوري بالمتصفح أو إضافة مفتاحك الخاص من صفحة الإعدادات.'}
+                    ? 'تُرسل طلبات تفريغ الصوت وترجمة يوتيوب مباشرة من متصفحك إلى Google Gemini باستخدام مفتاحك المحفوظ محلياً على جهازك.'
+                    : 'يعمل التفريغ الصوتي الذكي والترجمة بمفتاح Google Gemini المجاني الخاص بك فقط. يمكنك أيضاً استخدام الإملاء المباشر بالمتصفح (Web Speech) أو استخراج ترجمات يوتيوب العامة بدون مفتاح.'}
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="text-xs font-medium text-teal-700 hover:underline underline-offset-4 cursor-pointer shrink-0"
-            >
-              الإعدادات
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              {!userApiKey && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onRequestApiKey(
+                      'لتفريغ الملفات الصوتية (MP3/WAV/M4A) وترجمة الجمل تلقائياً، أضف مفتاح Gemini المجاني الخاص بك.'
+                    )
+                  }
+                  className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-teal-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-700 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                  <span>إضافة مفتاحك</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="text-xs font-medium text-teal-700 hover:underline underline-offset-4 cursor-pointer shrink-0"
+              >
+                الإعدادات
+              </button>
+            </div>
           </div>
 
           {/* Input Cards: Upload File + Record with Microphone */}
@@ -1956,18 +1870,16 @@ export function AudioTranscriptView({
               <span className="truncate max-w-[220px] font-medium text-slate-800">
                 الملف الحالي: {audioFileName}
               </span>
-              {geminiAvailable && (
-                <button
-                  type="button"
-                  disabled={isTranscribing}
-                  onClick={() =>
-                    void transcribeWithGemini(audioBlob, audioMime, audioFileName, 'upload')
-                  }
-                  className="text-teal-700 font-semibold hover:underline underline-offset-4 cursor-pointer whitespace-nowrap"
-                >
-                  إعادة التفريغ
-                </button>
-              )}
+              <button
+                type="button"
+                disabled={isTranscribing}
+                onClick={() =>
+                  void transcribeWithGemini(audioBlob, audioMime, audioFileName, 'upload')
+                }
+                className="text-teal-700 font-semibold hover:underline underline-offset-4 cursor-pointer whitespace-nowrap"
+              >
+                {userApiKey ? 'إعادة التفريغ' : 'تفريغ بـ Gemini'}
+              </button>
             </div>
           )}
         </section>
@@ -2324,14 +2236,30 @@ export function AudioTranscriptView({
 
           <div className="flex flex-wrap items-center gap-2 pt-1">
             {inputTab === 'youtube' ? (
-              <button
-                type="button"
-                onClick={() => setShowPasteFallback(true)}
-                className="inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-teal-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-teal-700 transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <ClipboardPaste className="w-3.5 h-3.5" />
-                <span>لصق النص يدوياً</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowPasteFallback(true)}
+                  className="inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-teal-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-teal-700 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <ClipboardPaste className="w-3.5 h-3.5" />
+                  <span>لصق النص يدوياً</span>
+                </button>
+                {!userApiKey && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onRequestApiKey(
+                        'للتفريغ الذكي لفيديوهات يوتيوب التي لا تحتوي على ترجمة نصية عامة، أضف مفتاح Gemini المجاني الخاص بك.'
+                      )
+                    }
+                    className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-teal-300 bg-white px-4 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-50 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>إضافة مفتاح Gemini للتفريغ الذكي</span>
+                  </button>
+                )}
+              </>
             ) : (
               <>
                 {audioBlob && (
@@ -2504,7 +2432,7 @@ export function AudioTranscriptView({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {!isEditingTranscript && hasUntranslated && geminiAvailable && (
+              {!isEditingTranscript && hasUntranslated && (
                 <button
                   type="button"
                   disabled={isTranslating}

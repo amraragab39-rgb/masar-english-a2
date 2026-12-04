@@ -24,6 +24,12 @@ const CLIENT_MAX_ATTEMPTS_PER_MODEL = 3;
 const CLIENT_RETRY_BACKOFF_MS = [2000, 5000, 10000] as const;
 
 let verifiedClientModel: string | null = null;
+let cachedClientGeneralModels: {
+  keyFingerprint: string;
+  models: string[];
+  fetchedAt: number;
+} | null = null;
+const excludedClientGeneralModels = new Set<string>();
 let cachedClientTtsModels: { keyFingerprint: string; models: string[]; fetchedAt: number } | null =
   null;
 const excludedClientTtsModels = new Set<string>();
@@ -56,6 +62,8 @@ export function saveUserGeminiApiKey(key: string): string {
     }
   }
   verifiedClientModel = null;
+  cachedClientGeneralModels = null;
+  excludedClientGeneralModels.clear();
   cachedClientTtsModels = null;
   excludedClientTtsModels.clear();
   return cleaned;
@@ -70,6 +78,8 @@ export function removeUserGeminiApiKey(): void {
     }
   }
   verifiedClientModel = null;
+  cachedClientGeneralModels = null;
+  excludedClientGeneralModels.clear();
   cachedClientTtsModels = null;
   excludedClientTtsModels.clear();
 }
@@ -154,19 +164,124 @@ function formatClientGeminiError(rawMessage: string, status: number): string {
   return `تعذّر الاتصال بـ Google Gemini بمفتاحك الخاص: ${rawMessage}`;
 }
 
+function isBlockedClientGeneralModel(rawId: string): boolean {
+  const id = rawId.trim().replace(/^models\//i, '').toLowerCase();
+  if (!id.startsWith('gemini-')) return true;
+  if (
+    /^gemini-1\./.test(id) ||
+    /^gemini-2\.0/.test(id) ||
+    /^gemini-2\.5/.test(id) ||
+    /^gemini-pro(?:-|$)/.test(id) ||
+    /^gemini-ultra/.test(id)
+  ) {
+    return true;
+  }
+  if (
+    /(?:image|imagen|tts|live|transcribe|translate|embedding|veo|lyria|genie|decision|omni|robotics|computer-use|customtools|deep-research|aqa|vision|audio-dialog|thinking-exp)/.test(
+      id
+    )
+  ) {
+    return true;
+  }
+  if (/^gemini-4-(?:neon|carbon|argon)/.test(id) || /^gemini-3(?:\.\d+)?-pro/.test(id)) {
+    return true;
+  }
+  return false;
+}
+
+async function getVerifiedClientGeneralModels(apiKey: string): Promise<string[]> {
+  const keyFingerprint = `${apiKey.slice(0, 6)}:${apiKey.slice(-4)}:${apiKey.length}`;
+  const now = Date.now();
+  if (
+    cachedClientGeneralModels &&
+    cachedClientGeneralModels.keyFingerprint === keyFingerprint &&
+    now - cachedClientGeneralModels.fetchedAt < 15 * 60 * 1000
+  ) {
+    const valid = cachedClientGeneralModels.models.filter(
+      (m) => !excludedClientGeneralModels.has(m)
+    );
+    if (valid.length > 0) return valid;
+  }
+
+  try {
+    const res = await fetch(
+      'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200',
+      {
+        headers: { 'x-goog-api-key': apiKey },
+      }
+    );
+
+    if (res.status === 400 || res.status === 401 || res.status === 403) {
+      const errData = (await res.json().catch(() => null)) as {
+        error?: { message?: string };
+      } | null;
+      const msg = errData?.error?.message || `HTTP ${res.status}`;
+      throw new Error(formatClientGeminiError(msg, res.status));
+    }
+
+    if (res.ok) {
+      const data = (await res.json()) as {
+        models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+      };
+      const available = new Set<string>();
+      for (const entry of data.models ?? []) {
+        if (!entry?.name) continue;
+        const methods = Array.isArray(entry.supportedGenerationMethods)
+          ? entry.supportedGenerationMethods
+          : [];
+        if (!methods.includes('generateContent')) continue;
+        const id = entry.name.trim().replace(/^models\//i, '');
+        if (isBlockedClientGeneralModel(id)) continue;
+        if (excludedClientGeneralModels.has(id)) continue;
+        available.add(id);
+      }
+
+      const ordered: string[] = [];
+      for (const preferred of CLIENT_MODEL_FALLBACK_CHAIN) {
+        if (available.has(preferred) && !ordered.includes(preferred)) {
+          ordered.push(preferred);
+        }
+      }
+      const extras = Array.from(available)
+        .filter((id) => !ordered.includes(id) && /(?:flash|lite|hydrogen)/i.test(id))
+        .sort((a, b) => b.localeCompare(a));
+      for (const extra of extras) {
+        if (ordered.length >= 5) break;
+        ordered.push(extra);
+      }
+
+      if (ordered.length > 0) {
+        cachedClientGeneralModels = { keyFingerprint, models: ordered, fetchedAt: now };
+        return ordered;
+      }
+    }
+  } catch (err) {
+    // Re-throw clear auth/invalid-key errors immediately so user gets instant Google feedback
+    if (err instanceof Error && /مفتاح|رفض خادم/i.test(err.message)) {
+      throw err;
+    }
+  }
+
+  return CLIENT_MODEL_FALLBACK_CHAIN.filter((m) => !excludedClientGeneralModels.has(m));
+}
+
 async function generateWithUserKey(
   apiKey: string,
   payloadBuilder: (model: string) => Record<string, unknown>,
   options?: { onRetryStatus?: (messageAr: string) => void }
 ): Promise<{ text: string; model: string }> {
+  const verifiedList = await getVerifiedClientGeneralModels(apiKey);
   const queue: string[] = [];
-  if (verifiedClientModel) {
+  if (verifiedClientModel && !excludedClientGeneralModels.has(verifiedClientModel)) {
     queue.push(verifiedClientModel);
   }
-  for (const candidate of CLIENT_MODEL_FALLBACK_CHAIN) {
+  for (const candidate of verifiedList) {
     if (!queue.includes(candidate)) {
       queue.push(candidate);
     }
+  }
+  if (queue.length === 0) {
+    queue.push(...CLIENT_MODEL_FALLBACK_CHAIN);
   }
 
   const tried = new Set<string>();
@@ -225,6 +340,7 @@ async function generateWithUserKey(
           isModelUnavailableError(msg) ||
           (res.status === 400 && /audio.*not supported|modality.*not supported/i.test(msg))
         ) {
+          excludedClientGeneralModels.add(model);
           const suggested = extractSuggestedModel(msg);
           if (suggested && !tried.has(suggested) && !queue.includes(suggested)) {
             queue.unshift(suggested);

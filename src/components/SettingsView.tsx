@@ -53,6 +53,7 @@ interface SettingsViewProps {
   userApiKey: string | null;
   onSaveUserApiKey: (key: string) => void;
   onRemoveUserApiKey: () => void;
+  onOpenKeyPromptSheet: () => void;
 }
 
 export function SettingsView({
@@ -71,6 +72,7 @@ export function SettingsView({
   userApiKey,
   onSaveUserApiKey,
   onRemoveUserApiKey,
+  onOpenKeyPromptSheet,
 }: SettingsViewProps) {
   const [draftKey, setDraftKey] = useState<string>(userApiKey ?? '');
   const [showKey, setShowKey] = useState<boolean>(false);
@@ -100,6 +102,12 @@ export function SettingsView({
     }
 
     onSelectGeminiTtsVoice(voiceId);
+
+    if (!userApiKey) {
+      onOpenKeyPromptSheet();
+      return;
+    }
+
     speakEnglish("Hello! Welcome to Masar. Let's practice English together.", {
       voice: voiceId,
       forceGemini: true,
@@ -132,7 +140,7 @@ export function SettingsView({
     onSaveUserApiKey(cleaned);
     setDraftKey(cleaned);
     setFeedback({
-      text: 'تم حفظ مفتاحك الخاص محلياً في المتصفح. أنت الآن بتستخدم مفتاحك الخاص.',
+      text: 'تم حفظ مفتاحك الخاص محلياً في المتصفح. جميع مميزات الذكاء الاصطناعي وصوت Gemini أصبحت مفعّلة.',
       tone: 'teal',
     });
   };
@@ -142,7 +150,7 @@ export function SettingsView({
     setDraftKey('');
     setShowKey(false);
     setFeedback({
-      text: 'تم مسح مفتاحك الخاص. عاد التطبيق لاستخدام مفتاح التطبيق الافتراضي.',
+      text: 'تم مسح مفتاحك الخاص. تستمر الوحدات والمراجعة بصوت الجهاز، ويمكنك إضافة مفتاحك في أي وقت لتفعيل مميزات الذكاء الاصطناعي.',
       tone: 'slate',
     });
   };
@@ -334,9 +342,11 @@ export function SettingsView({
             <p className="text-sm font-bold text-slate-900">تفعيل صوت Gemini (شبه بشري)</p>
             <p className="text-xs leading-relaxed text-slate-600">
               {geminiTtsEnabled
-                ? `الصوت النشط الآن: Gemini — ${currentVoiceMeta.id} (${currentVoiceMeta.toneAr})${
-                    lastVerifiedTtsModel ? ` · ${lastVerifiedTtsModel}` : ''
-                  }`
+                ? isUsingPersonalKey
+                  ? `الصوت النشط الآن: Gemini — ${currentVoiceMeta.id} (${currentVoiceMeta.toneAr})${
+                      lastVerifiedTtsModel ? ` · ${lastVerifiedTtsModel}` : ''
+                    }`
+                  : 'صوت Gemini مفعّل، ويعمل بمفتاحك المجاني فقط — يُستخدم صوت الجهاز تلقائياً حتى إضافة مفتاحك أدناه.'
                 : 'الصوت النشط الآن: صوت الجهاز الافتراضي (SpeechSynthesis).'}
             </p>
           </div>
@@ -453,8 +463,9 @@ export function SettingsView({
               إعدادات مفتاح الذكاء الاصطناعي
             </h2>
             <p className="text-sm leading-relaxed text-slate-600">
-              يمكنك استخدام مفتاح التطبيق الافتراضي مجاناً، أو إدخال مفتاح Google Gemini API
-              الخاص بك لتشغيل «مدرب المحادثة» وتفريغ الصوت ويوتيوب والملء التلقائي بحصتك الخاصة.
+              تعمل مميزات الذكاء الاصطناعي في «مسار» (مدرب المحادثة، قصة اليوم، تفريغ الصوت ويوتيوب،
+              الملء التلقائي، وصوت Gemini شبه البشري) بمفتاح Google Gemini API المجاني الخاص بك فقط.
+              الوحدات التعليمية والمراجعة والبطاقات والخطة اليومية تعمل دائماً بدون مفتاح.
             </p>
           </div>
           <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-teal-50 text-teal-700 border border-teal-100">
@@ -467,23 +478,33 @@ export function SettingsView({
           className={`rounded-xl border px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 ${
             isUsingPersonalKey
               ? 'border-teal-200 bg-teal-50/70 text-teal-950'
-              : 'border-slate-200 bg-slate-50 text-slate-800'
+              : 'border-amber-200 bg-amber-50/60 text-amber-950'
           }`}
         >
           <div className="text-sm">
-            <span className="text-slate-500">الوضع الحالي: </span>
+            <span className="text-slate-600">الحالة الحالية: </span>
             <span className="font-bold">
-              {isUsingPersonalKey ? 'بتستخدم مفتاحك الخاص' : 'بتستخدم مفتاح التطبيق'}
+              {isUsingPersonalKey
+                ? 'مفتاحك الخاص محفوظ ومفعّل'
+                : 'لم يتم إدخال مفتاح بعد (مطلوب لمميزات الذكاء الاصطناعي)'}
             </span>
           </div>
 
-          {userApiKey && (
+          {userApiKey ? (
             <span
               dir="ltr"
               className="text-xs font-mono text-teal-800 bg-white border border-teal-200/80 rounded-lg px-2.5 py-1"
             >
               {maskApiKey(userApiKey)}
             </span>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenKeyPromptSheet}
+              className="text-xs font-semibold text-teal-700 hover:underline underline-offset-4 cursor-pointer whitespace-nowrap"
+            >
+              خطوات التفعيل السريع
+            </button>
           )}
         </div>
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
@@ -30,6 +30,7 @@ import { AudioTranscriptView } from './components/AudioTranscriptView';
 import { ConversationCoachView } from './components/ConversationCoachView';
 import { SettingsView } from './components/SettingsView';
 import { StudyPlanSection } from './components/StudyPlanSection';
+import { GeminiKeyPromptModal } from './components/GeminiKeyPromptModal';
 import { OfflineBanner, PWAInstallButton } from './components/PWAInstallControls';
 import {
   dismissTtsFallbackNotice,
@@ -70,10 +71,17 @@ export default function App() {
   const [unitLevelFilter, setUnitLevelFilter] = useState<'ALL' | CEFRLevel>('ALL');
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const [userApiKey, setUserApiKey] = useState<string | null>(() => getUserGeminiApiKey());
+  const [isKeyPromptOpen, setIsKeyPromptOpen] = useState(false);
+  const [keyPromptHint, setKeyPromptHint] = useState<string | null>(null);
   const [ttsFallbackNotice, setTtsFallbackNotice] = useState<string | null>(null);
 
   useEffect(() => {
     return subscribeTtsFallbackNotice(setTtsFallbackNotice);
+  }, []);
+
+  const openKeyPromptModal = useCallback((hint?: string) => {
+    setKeyPromptHint(hint ?? null);
+    setIsKeyPromptOpen(true);
   }, []);
 
   const handleSaveUserApiKey = (rawKey: string) => {
@@ -359,6 +367,7 @@ export default function App() {
           <DailyStoryView
             learnerLevel={store.learnerLevel}
             userApiKey={userApiKey}
+            onRequestApiKey={openKeyPromptModal}
             dueItems={store.dueItems}
             completedExerciseIds={store.progress.completedExerciseIds}
             isItemSaved={store.isItemSaved}
@@ -817,6 +826,7 @@ export default function App() {
           <ConversationCoachView
             learnerLevel={store.learnerLevel}
             userApiKey={userApiKey}
+            onRequestApiKey={openKeyPromptModal}
             isItemSaved={store.isItemSaved}
             onToggleSave={store.toggleSaveItem}
             onAwardXp={store.awardXp}
@@ -826,6 +836,7 @@ export default function App() {
         ) : navSection === 'audio' ? (
           <AudioTranscriptView
             userApiKey={userApiKey}
+            onRequestApiKey={openKeyPromptModal}
             isItemSaved={store.isItemSaved}
             onToggleSave={store.toggleSaveItem}
             onAwardXp={store.awardXp}
@@ -858,6 +869,11 @@ export default function App() {
             userApiKey={userApiKey}
             onSaveUserApiKey={handleSaveUserApiKey}
             onRemoveUserApiKey={handleRemoveUserApiKey}
+            onOpenKeyPromptSheet={() =>
+              openKeyPromptModal(
+                'أضف مفتاح Gemini المجاني الخاص بك لتفعيل جميع مميزات الذكاء الاصطناعي وصوت Gemini شبه البشري.'
+              )
+            }
           />
         ) : (
           <ProgressView
@@ -954,6 +970,7 @@ export default function App() {
         isOpen={isAddModalOpen}
         learnerLevel={store.learnerLevel}
         userApiKey={userApiKey}
+        onRequestApiKey={openKeyPromptModal}
         onClose={() => setIsAddModalOpen(false)}
         onAdd={store.addCustomItem}
       />
@@ -965,6 +982,18 @@ export default function App() {
         onClose={() => setIsPlacementModalOpen(false)}
         onSelectManualLevel={(lvl) => store.setLearnerLevel(lvl)}
         onCompletePlacement={(res, appliedLevel) => store.savePlacementResult(res, appliedLevel)}
+      />
+
+      {/* BYOK Personal Gemini API Key Setup Sheet */}
+      <GeminiKeyPromptModal
+        isOpen={isKeyPromptOpen}
+        initialKey={userApiKey}
+        contextHintAr={keyPromptHint}
+        onClose={() => setIsKeyPromptOpen(false)}
+        onSaveKey={(rawKey) => {
+          handleSaveUserApiKey(rawKey);
+          setIsKeyPromptOpen(false);
+        }}
       />
 
       {/* Subtle Offline Indicator */}

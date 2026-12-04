@@ -20,6 +20,8 @@ export interface SpeakSequenceOptions extends SpeakOptions {
 const ACTIVE_TTS_MODEL_STORAGE_KEY = 'masar_tts_active_model_v1';
 const TEMPORARY_FALLBACK_NOTICE_AR =
   'بنستخدم صوت الجهاز مؤقتاً لأن صوت Gemini غير متاح حالياً';
+const NO_KEY_FALLBACK_NOTICE_AR =
+  'بنستخدم صوت الجهاز حالياً — أضف مفتاح Gemini المجاني من الإعدادات لتفعيل الصوت شبه البشري';
 
 let activePlaybackSessionId = 0;
 let activeAudioElement: HTMLAudioElement | null = null;
@@ -241,46 +243,21 @@ async function fetchOrLoadGeminiClip(
     throw new DOMException('Aborted', 'AbortError');
   }
 
-  // 2. Branch: user's own Gemini key (browser direct) vs server /api/tts
+  // 2. BYOK-only: call Google Gemini TTS directly with the visitor's own API key
   const userApiKey = getUserGeminiApiKey();
-  let blob: Blob;
-  let mimeType: string;
-  let model: string;
-
-  if (userApiKey) {
-    const result = await callUserGeminiTts({
-      apiKey: userApiKey,
-      text,
-      voice,
-      signal,
-    });
-    blob = result.blob;
-    mimeType = result.mimeType;
-    model = result.model;
-  } else {
-    const res = await fetch('/api/tts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, voice }),
-      signal,
-    });
-
-    if (!res.ok) {
-      throw new Error(`TTS server HTTP ${res.status}`);
-    }
-
-    const contentType = (res.headers.get('Content-Type') || '').toLowerCase();
-    if (!contentType.startsWith('audio/')) {
-      throw new Error('Unexpected non-audio TTS response');
-    }
-
-    blob = await res.blob();
-    if (blob.size === 0) {
-      throw new Error('Empty TTS audio blob');
-    }
-    mimeType = contentType.split(';')[0].trim() || 'audio/wav';
-    model = res.headers.get('X-TTS-Model')?.trim() || preferredModel || 'gemini-tts';
+  if (!userApiKey) {
+    throw new Error('PERSONAL_KEY_REQUIRED');
   }
+
+  const result = await callUserGeminiTts({
+    apiKey: userApiKey,
+    text,
+    voice,
+    signal,
+  });
+  const blob = result.blob;
+  const mimeType = result.mimeType;
+  const model = result.model;
 
   rememberActiveTtsModel(model);
 
@@ -400,6 +377,7 @@ export function speakEnglishSequence(
 
   void (async () => {
     let hasTriggeredStart = false;
+    let skipGeminiForSequence = false;
     let prefetchedNext: Promise<{
       blob: Blob;
       mimeType: string;
@@ -415,7 +393,7 @@ export function speakEnglishSequence(
         const clipText = cleanedList[i];
         let playedOk = false;
 
-        if (useGemini) {
+        if (useGemini && !skipGeminiForSequence) {
           try {
             const clipPromise =
               prefetchedNext && prefetchedIndex === i
@@ -464,9 +442,15 @@ export function speakEnglishSequence(
             if (controller.signal.aborted || sessionId !== activePlaybackSessionId) {
               return;
             }
-            // Gemini TTS failed after retries -> automatic fallback to device voice + subtle note
-            void err;
-            setFallbackNotice(TEMPORARY_FALLBACK_NOTICE_AR);
+            const missingKey =
+              err instanceof Error && err.message === 'PERSONAL_KEY_REQUIRED';
+            if (missingKey) {
+              skipGeminiForSequence = true;
+              setFallbackNotice(NO_KEY_FALLBACK_NOTICE_AR);
+            } else {
+              // Gemini TTS failed after retries -> automatic fallback to device voice + subtle note
+              setFallbackNotice(TEMPORARY_FALLBACK_NOTICE_AR);
+            }
             options.onSentenceStart?.(i);
             playedOk = await playWithDeviceVoiceAsync(clipText, rate, sessionId, () => {
               if (!hasTriggeredStart) {
@@ -476,7 +460,7 @@ export function speakEnglishSequence(
             });
           }
         } else {
-          // User toggled Gemini voice OFF -> use device speechSynthesis directly (no warning note)
+          // User toggled Gemini voice OFF (or no personal key for remaining clips) -> device speechSynthesis
           options.onSentenceStart?.(i);
           playedOk = await playWithDeviceVoiceAsync(clipText, rate, sessionId, () => {
             if (!hasTriggeredStart) {

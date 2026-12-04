@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Clock,
   Headphones,
+  KeyRound,
   Lightbulb,
   Loader2,
   MapPin,
@@ -49,6 +50,7 @@ const XP_COMPLETION_BONUS = 15;
 interface ConversationCoachViewProps {
   learnerLevel: CEFRLevel;
   userApiKey: string | null;
+  onRequestApiKey: (hint?: string) => void;
   isItemSaved: (english: string) => boolean;
   onToggleSave: (candidate: SaveCandidate) => void;
   onAwardXp: (amount: number, exerciseId?: string, silent?: boolean) => void;
@@ -104,6 +106,7 @@ function formatTimerClock(totalSeconds: number): string {
 export function ConversationCoachView({
   learnerLevel,
   userApiKey,
+  onRequestApiKey,
   isItemSaved,
   onToggleSave,
   onAwardXp,
@@ -144,6 +147,19 @@ export function ConversationCoachView({
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const autoPromptedKeyRef = useRef(false);
+
+  // Prompt immediately when opening Coach with no personal Gemini API key
+  useEffect(() => {
+    if (userApiKey) {
+      autoPromptedKeyRef.current = false;
+      return;
+    }
+    if (!autoPromptedKeyRef.current) {
+      autoPromptedKeyRef.current = true;
+      onRequestApiKey('لتشغيل «مدرب المحادثة التفاعلي»، أضف مفتاح Gemini المجاني الخاص بك.');
+    }
+  }, [userApiKey, onRequestApiKey]);
 
   // Clean up speech recognition & TTS on unmount
   useEffect(() => {
@@ -233,6 +249,11 @@ export function ConversationCoachView({
   };
 
   const fetchOpeningMessage = async (scenario: CoachScenario) => {
+    if (!userApiKey) {
+      onRequestApiKey('لبدء المحادثة مع المدرب الذكي، أضف مفتاح Gemini المجاني الخاص بك.');
+      return;
+    }
+
     setIsLoading(true);
     setLoadingStatusText('المدرب يبدأ المحادثة ويجهّز السؤال الأول...');
     setErrorMsg(null);
@@ -246,35 +267,16 @@ export function ConversationCoachView({
     }, 14000);
 
     try {
-      let data: ChatApiResponse;
-      if (userApiKey) {
-        data = await callUserGeminiCoachChat(
-          userApiKey,
-          {
-            scenarioId: scenario.id,
-            mode: 'start',
-            level: learnerLevel,
-            history: [],
-          },
-          (msg) => setLoadingStatusText(msg)
-        );
-      } else {
-        const response = await fetch('/api/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            scenarioId: scenario.id,
-            mode: 'start',
-            level: learnerLevel,
-            history: [],
-          }),
-        });
-
-        data = (await response.json()) as ChatApiResponse;
-        if (!response.ok || !data.replySentences?.length) {
-          throw new Error(data.error || 'تعذّر بدء المحادثة مع المدرب.');
-        }
-      }
+      const data: ChatApiResponse = await callUserGeminiCoachChat(
+        userApiKey,
+        {
+          scenarioId: scenario.id,
+          mode: 'start',
+          level: learnerLevel,
+          history: [],
+        },
+        (msg) => setLoadingStatusText(msg)
+      );
 
       if (!data.replySentences?.length) {
         throw new Error('تعذّر بدء المحادثة مع المدرب.');
@@ -313,6 +315,10 @@ export function ConversationCoachView({
   };
 
   const handleStartScenario = (scenario: CoachScenario) => {
+    if (!userApiKey) {
+      onRequestApiKey('لبدء المحادثة مع المدرب الذكي، أضف مفتاح Gemini المجاني الخاص بك.');
+      return;
+    }
     stopListening();
     stopSpeaking();
     const now = Date.now();
@@ -334,6 +340,10 @@ export function ConversationCoachView({
 
   const sendLearnerReply = async (rawText: string, isRetry = false) => {
     if (!selectedScenario || isLoading) return;
+    if (!userApiKey) {
+      onRequestApiKey('لإرسال ردك والحصول على تقييم المدرب الذكي، أضف مفتاح Gemini المجاني الخاص بك.');
+      return;
+    }
     const trimmed = rawText.trim();
     if (!trimmed) return;
 
@@ -382,38 +392,17 @@ export function ConversationCoachView({
 
     try {
       const historyPayload = isRetry ? historyForApi.slice(0, -1) : historyForApi;
-      let data: ChatApiResponse;
-
-      if (userApiKey) {
-        data = await callUserGeminiCoachChat(
-          userApiKey,
-          {
-            scenarioId: selectedScenario.id,
-            mode: 'reply',
-            userMessage: trimmed,
-            level: learnerLevel,
-            history: historyPayload,
-          },
-          (msg) => setLoadingStatusText(msg)
-        );
-      } else {
-        const response = await fetch('/api/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            scenarioId: selectedScenario.id,
-            mode: 'reply',
-            userMessage: trimmed,
-            level: learnerLevel,
-            history: historyPayload,
-          }),
-        });
-
-        data = (await response.json()) as ChatApiResponse;
-        if (!response.ok || !data.replySentences?.length) {
-          throw new Error(data.error || 'تعذّر الحصول على رد المدرب.');
-        }
-      }
+      const data: ChatApiResponse = await callUserGeminiCoachChat(
+        userApiKey,
+        {
+          scenarioId: selectedScenario.id,
+          mode: 'reply',
+          userMessage: trimmed,
+          level: learnerLevel,
+          history: historyPayload,
+        },
+        (msg) => setLoadingStatusText(msg)
+      );
 
       if (!data.replySentences?.length) {
         throw new Error('تعذّر الحصول على رد المدرب.');
@@ -548,8 +537,8 @@ export function ConversationCoachView({
                 المستوى النشط: {learnerLevel} ({levelMeta.labelAr})
               </span>
               <span className="text-slate-300">·</span>
-              <span className="font-semibold text-slate-800">
-                {userApiKey ? 'بتستخدم مفتاحك الخاص' : 'بتستخدم مفتاح التطبيق'}
+              <span className={`font-semibold ${userApiKey ? 'text-teal-700' : 'text-amber-800'}`}>
+                {userApiKey ? 'مفتاحك الخاص مفعّل' : 'يتطلب مفتاح Gemini مجاني'}
               </span>
             </div>
             <button
@@ -561,6 +550,35 @@ export function ConversationCoachView({
             </button>
           </div>
         </section>
+
+        {!userApiKey && (
+          <section className="rounded-2xl border border-teal-200 bg-teal-50/60 p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-start gap-3 min-w-0 flex-1">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-teal-700 border border-teal-200">
+                <KeyRound className="w-5 h-5" />
+              </div>
+              <div className="space-y-1 min-w-0">
+                <h2 className="text-base font-bold text-slate-900">
+                  فعّل مميزات الذكاء الاصطناعي بمفتاحك المجاني
+                </h2>
+                <p className="text-xs sm:text-sm leading-relaxed text-slate-600">
+                  يعمل «مدرب المحادثة» بمفتاح Google Gemini المجاني الخاص بك فقط (يُحفظ على جهازك
+                  ويُرسل إلى Google مباشرة).
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                onRequestApiKey('لتشغيل «مدرب المحادثة التفاعلي»، أضف مفتاح Gemini المجاني الخاص بك.')
+              }
+              className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-teal-600 px-5 py-2 text-sm font-semibold text-white hover:bg-teal-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <KeyRound className="w-4 h-4 shrink-0" />
+              <span>إضافة مفتاحك المجاني</span>
+            </button>
+          </section>
+        )}
 
         {/* 5 Scenario Cards */}
         <section className="space-y-4">
@@ -871,8 +889,8 @@ export function ConversationCoachView({
                 </>
               )}
               <span className="mx-2 text-slate-300">·</span>
-              <span className={userApiKey ? 'font-semibold text-teal-700' : 'text-slate-500'}>
-                {userApiKey ? 'بتستخدم مفتاحك الخاص' : 'بتستخدم مفتاح التطبيق'}
+              <span className={userApiKey ? 'font-semibold text-teal-700' : 'text-amber-800'}>
+                {userApiKey ? 'مفتاحك الخاص مفعّل' : 'يتطلب مفتاح Gemini مجاني'}
               </span>
             </p>
           </div>

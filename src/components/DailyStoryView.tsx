@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  KeyRound,
   Loader2,
   RotateCcw,
   Snail,
@@ -35,6 +36,7 @@ const DAILY_STORY_XP = 10;
 interface DailyStoryViewProps {
   learnerLevel: CEFRLevel;
   userApiKey: string | null;
+  onRequestApiKey: (hint?: string) => void;
   dueItems: SavedItem[];
   completedExerciseIds: string[];
   isItemSaved: (english: string) => boolean;
@@ -61,6 +63,7 @@ interface StoryApiResponse {
 export function DailyStoryView({
   learnerLevel,
   userApiKey,
+  onRequestApiKey,
   dueItems,
   completedExerciseIds,
   isItemSaved,
@@ -86,6 +89,7 @@ export function DailyStoryView({
 
   const generatingRef = useRef(false);
   const mountedRef = useRef(true);
+  const autoPromptedKeyRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -133,6 +137,10 @@ export function DailyStoryView({
       return;
     }
 
+    if (!userApiKey) {
+      return;
+    }
+
     if (generatingRef.current) return;
     generatingRef.current = true;
     setIsGenerating(true);
@@ -153,43 +161,19 @@ export function DailyStoryView({
     }, 15000);
 
     try {
-      let data: StoryApiResponse;
-
-      if (userApiKey) {
-        data = await callUserGeminiDailyStory(
-          userApiKey,
-          {
-            dateKey: todayKey,
-            level: learnerLevel,
-            topicEn: todayTopic.topicEn,
-            topicHint: todayTopic.promptHint,
-            dueWords: dueWordsForStory,
-          },
-          (msg) => {
-            if (mountedRef.current) setLoadingStatus(msg);
-          }
-        );
-      } else {
-        const res = await fetch('/api/daily-story', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            dateKey: todayKey,
-            level: learnerLevel,
-            topicEn: todayTopic.topicEn,
-            topicHint: todayTopic.promptHint,
-            dueWords: dueWordsForStory,
-          }),
-        });
-
-        data = (await res.json().catch(() => ({}))) as StoryApiResponse;
-        if (!res.ok || !data.titleEn || !data.sentences?.length) {
-          throw new Error(
-            data.error ||
-              'تعذّر توليد قصة اليوم حالياً. اضغط إعادة المحاولة، أو تصفح القصص السابقة في الأرشيف.'
-          );
+      const data: StoryApiResponse = await callUserGeminiDailyStory(
+        userApiKey,
+        {
+          dateKey: todayKey,
+          level: learnerLevel,
+          topicEn: todayTopic.topicEn,
+          topicHint: todayTopic.promptHint,
+          dueWords: dueWordsForStory,
+        },
+        (msg) => {
+          if (mountedRef.current) setLoadingStatus(msg);
         }
-      }
+      );
 
       if (!data.titleEn || !data.sentences?.length) {
         throw new Error('تعذّر توليد قصة اليوم بشكل كامل. جرّب إعادة المحاولة.');
@@ -255,12 +239,23 @@ export function DailyStoryView({
     }
   }, [todayKey, learnerLevel, todayTopic, userApiKey, dueWordsForStory, onStoriesUpdated]);
 
-  // Auto-generate today's story ONCE if not already cached for today's calendar date
+  // Auto-generate today's story ONCE if not already cached and personal key exists; otherwise prompt for key
   useEffect(() => {
-    if (!todayStory && !generatingRef.current && !errorMsg) {
+    if (todayStory) {
+      return;
+    }
+    if (!userApiKey) {
+      if (!autoPromptedKeyRef.current) {
+        autoPromptedKeyRef.current = true;
+        onRequestApiKey('لتوليد «قصة اليوم» المخصّصة لمستواك، أضف مفتاح Gemini المجاني الخاص بك.');
+      }
+      return;
+    }
+    autoPromptedKeyRef.current = false;
+    if (!generatingRef.current && !errorMsg) {
       void generateTodayStory();
     }
-  }, [todayStory, errorMsg, generateTodayStory]);
+  }, [todayStory, userApiKey, errorMsg, generateTodayStory, onRequestApiKey]);
 
   const handleOpenStory = (dateKey: string) => {
     stopSpeaking();
@@ -421,7 +416,9 @@ export function DailyStoryView({
               {isViewingToday ? 'قصة اليوم' : `من الأرشيف (${viewingDateKey})`}
             </span>
             <span className="text-slate-300">·</span>
-            <span>{userApiKey ? 'بتستخدم مفتاحك الخاص' : 'بتستخدم مفتاح التطبيق'}</span>
+            <span className={userApiKey ? 'font-semibold text-teal-700' : 'font-semibold text-amber-800'}>
+              {userApiKey ? 'مفتاحك الخاص مفعّل' : 'يتطلب مفتاح Gemini مجاني'}
+            </span>
           </div>
 
           <div className="flex items-center gap-3">
@@ -445,8 +442,46 @@ export function DailyStoryView({
         </div>
       </section>
 
-      {/* Main Story Area: Loading / Error / Story Reader */}
-      {isViewingToday && isGenerating && !todayStory ? (
+      {/* Main Story Area: No Key Prompt / Loading / Error / Story Reader */}
+      {isViewingToday && !todayStory && !userApiKey && !isGenerating ? (
+        <section className="rounded-2xl border border-teal-200 bg-white p-6 sm:p-8 space-y-4">
+          <div className="flex items-start gap-3.5">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-teal-50 text-teal-700 border border-teal-100">
+              <KeyRound className="w-5 h-5" />
+            </div>
+            <div className="space-y-1.5 min-w-0">
+              <h1 className="text-lg sm:text-xl font-bold text-slate-900">
+                فعّل مميزات الذكاء الاصطناعي بمفتاحك المجاني
+              </h1>
+              <p className="text-sm leading-relaxed text-slate-600">
+                لتوليد «قصة اليوم» المخصّصة لمستواك ({learnerLevel}) عن «{todayTopic.topicAr}»، أضف
+                مفتاح Google Gemini المجاني الخاص بك. يُحفظ المفتاح على جهازك فقط، وبمجرد حفظه ستبدأ
+                القصة في التوليد فوراً.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() =>
+                onRequestApiKey('لتوليد «قصة اليوم» المخصّصة لمستواك، أضف مفتاح Gemini المجاني الخاص بك.')
+              }
+              className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-teal-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-700 transition-colors cursor-pointer"
+            >
+              <KeyRound className="w-4 h-4 shrink-0" />
+              <span>إضافة مفتاحك المجاني الآن</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:border-teal-300 transition-colors cursor-pointer"
+            >
+              <span>الإعدادات</span>
+            </button>
+          </div>
+        </section>
+      ) : isViewingToday && isGenerating && !todayStory ? (
         <section
           role="status"
           aria-live="polite"

@@ -9,6 +9,7 @@ interface AddCustomItemModalProps {
   isOpen: boolean;
   learnerLevel: CEFRLevel;
   userApiKey: string | null;
+  onRequestApiKey: (hint?: string) => void;
   onClose: () => void;
   onAdd: (input: CustomItemInput) => boolean;
 }
@@ -17,6 +18,7 @@ export function AddCustomItemModal({
   isOpen,
   learnerLevel,
   userApiKey,
+  onRequestApiKey,
   onClose,
   onAdd,
 }: AddCustomItemModalProps) {
@@ -65,6 +67,15 @@ export function AddCustomItemModal({
 
     if (isAutoFilling) return;
 
+    if (!userApiKey) {
+      if (trigger === 'button') {
+        onRequestApiKey(
+          'لتفعيل «الملء التلقائي» للترجمة والمثال والملاحظة، أضف مفتاح Gemini المجاني الخاص بك.'
+        );
+      }
+      return;
+    }
+
     const targetKind = kind;
     const hasEmptyTarget =
       targetKind === 'word'
@@ -91,48 +102,15 @@ export function AddCustomItemModal({
     }, 5500);
 
     try {
-      let result: { arabic: string; exampleEn: string; noteAr: string };
-
-      if (userApiKey) {
-        result = await callUserGeminiAutoFillItem(
-          userApiKey,
-          { english: trimmedEn, kind: targetKind, level: learnerLevel },
-          (msg) => {
-            if (isOpenRef.current && requestNonceRef.current === nonce) {
-              setAutoFillStatus(msg);
-            }
+      const result = await callUserGeminiAutoFillItem(
+        userApiKey,
+        { english: trimmedEn, kind: targetKind, level: learnerLevel },
+        (msg) => {
+          if (isOpenRef.current && requestNonceRef.current === nonce) {
+            setAutoFillStatus(msg);
           }
-        );
-      } else {
-        const res = await fetch('/api/autofill-item', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            english: trimmedEn,
-            kind: targetKind,
-            level: learnerLevel,
-          }),
-        });
-
-        const payload = (await res.json().catch(() => null)) as {
-          arabic?: string;
-          exampleEn?: string;
-          noteAr?: string;
-          error?: string;
-        } | null;
-
-        if (!res.ok || !payload || !payload.arabic) {
-          throw new Error(
-            payload?.error || 'تعذّر الملء التلقائي حالياً. يمكنك إكمال الحقول يدوياً.'
-          );
         }
-
-        result = {
-          arabic: payload.arabic,
-          exampleEn: payload.exampleEn ?? '',
-          noteAr: payload.noteAr ?? '',
-        };
-      }
+      );
 
       if (!isOpenRef.current || requestNonceRef.current !== nonce) {
         return;
