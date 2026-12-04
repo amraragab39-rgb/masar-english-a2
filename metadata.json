@@ -1,0 +1,6 @@
+{
+  "name": "مسار — تعلم الإنجليزية A2",
+  "description": "تطبيق تفاعلي لتعلم اللغة الإنجليزية لمستوى A2 بواجهة عربية شاملة، يتضمن وحدات للمفردات والاستماع والقراءة والكتابة والمحادثة، مع نظام الحفظ والمراجعة والبطاقات التعليمية.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

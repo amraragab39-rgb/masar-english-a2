@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="96" fill="#0F766E" />
+  <path
+    d="M112 372 C176 332, 232 332, 256 352 C280 332, 336 332, 400 372"
+    fill="none"
+    stroke="#FFFFFF"
+    stroke-opacity="0.35"
+    stroke-width="20"
+    stroke-linecap="round"
+  />
+  <text
+    x="256"
+    y="296"
+    text-anchor="middle"
+    font-family="IBM Plex Sans Arabic, Arial, sans-serif"
+    font-size="250"
+    font-weight="700"
+    fill="#FFFFFF"
+  >م</text>
+</svg>
