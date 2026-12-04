@@ -506,6 +506,16 @@ function youtubeRelayRateLimiter(req: Request, res: Response, next: NextFunction
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+
+  // --- Security Headers Middleware (all responses) ---
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    next();
+  });
+
   app.use(express.json({ limit: '25mb' }));
 
   // --- Disabled Server AI Endpoints (BYOK-only defense in depth: never consume server GEMINI_API_KEY) ---
@@ -673,13 +683,11 @@ async function startServer() {
           'تعذّر جلب ملف الترجمة النصية مباشرة من يوتيوب لهذا الفيديو حالياً. يمكنك إضافة مفتاح Gemini المجاني لتحليل الفيديو، أو نسخ النص من «إظهار النص / Show transcript» في يوتيوب ولصقه في المربع أدناه.',
       });
     } catch (err: unknown) {
-      const detail = err instanceof Error ? err.message : String(err);
-      console.error('YouTube prepare error:', detail);
+      console.error('YouTube prepare error:', err);
       res.status(500).json({
         errorCode: 'YOUTUBE_FETCH_FAILED',
         error:
           'حدث خطأ أثناء الاتصال بيوتيوب لتحليل الفيديو. يمكنك لصق النص يدوياً في المربع أدناه كبديل مباشر.',
-        details: detail,
       });
     }
   });
@@ -764,13 +772,11 @@ async function startServer() {
           'تعذّر جلب الترجمة النصية (Captions) من يوتيوب لهذا الفيديو حالياً. يمكنك فتح "إظهار النص / Show transcript" في يوتيوب ونسخ النص ثم لصقه في المربع أدناه.',
       });
     } catch (err: unknown) {
-      const detail = err instanceof Error ? err.message : String(err);
-      console.error('YouTube transcript error:', detail);
+      console.error('YouTube transcript error:', err);
       res.status(500).json({
         errorCode: 'YOUTUBE_FETCH_FAILED',
         error:
           'حدث خطأ أثناء الاتصال بيوتيوب لجلب الترجمة النصية. يمكنك لصق النص يدوياً في المربع أدناه كبديل مباشر.',
-        details: detail,
       });
     }
   });
