@@ -10,6 +10,7 @@ import {
   KeyRound,
   Languages,
   Link2,
+  ListVideo,
   Loader2,
   Mic,
   Pause,
@@ -51,6 +52,7 @@ import {
   listStoredAudioClipIds,
   saveStoredAudioClip,
 } from '../utils/audioStorage';
+import { YouTubeBatchImporter } from './YouTubeBatchImporter';
 
 const TRANSCRIPTS_STORAGE_KEY = 'masar_a2_transcripts_v1';
 const ACTIVE_TRANSCRIPT_ID_KEY = 'masar_a2_active_transcript_id_v1';
@@ -203,6 +205,7 @@ export function AudioTranscriptView({
 
   // Section sub-tab: Upload/Mic vs From YouTube
   const [inputTab, setInputTab] = useState<'audio' | 'youtube'>('audio');
+  const [youtubeMode, setYoutubeMode] = useState<'single' | 'playlist' | 'bulk'>('single');
 
   // YouTube & manual paste fallback state
   const [youtubeUrl, setYoutubeUrl] = useState('');
@@ -244,6 +247,9 @@ export function AudioTranscriptView({
     useState<SavedTranscriptRecord['engine']>(() => initialActive?.engine ?? 'gemini');
   const [transcriptSourceUrl, setTranscriptSourceUrl] = useState<string | undefined>(
     () => initialActive?.sourceUrl
+  );
+  const [transcriptSourceTag, setTranscriptSourceTag] = useState<string | undefined>(
+    () => initialActive?.sourceTag
   );
   const [transcriptCoverage, setTranscriptCoverage] = useState<TranscriptCoverageInfo | undefined>(
     () => initialActive?.coverage
@@ -391,12 +397,15 @@ export function AudioTranscriptView({
     }
   }, [playbackRate, audioUrl]);
 
+  const historyRef = useRef<SavedTranscriptRecord[]>(history);
+  historyRef.current = history;
+
   const upsertHistoryRecord = (record: SavedTranscriptRecord) => {
     setHistory((prev) => {
       const filtered = prev.filter((item) => item.id !== record.id);
       const combined = [record, ...filtered];
-      const kept = combined.slice(0, 12);
-      const evicted = combined.slice(12);
+      const kept = combined.slice(0, 60);
+      const evicted = combined.slice(60);
       if (evicted.length > 0) {
         evicted.forEach((item) => {
           void deleteStoredAudioClip(item.id);
@@ -1049,6 +1058,7 @@ export function AudioTranscriptView({
       sourceType: transcriptSource,
       engine: transcriptEngine,
       sourceUrl: transcriptSourceUrl,
+      sourceTag: transcriptSourceTag ?? existingRecord?.sourceTag,
       coverage: transcriptCoverage,
       hasStoredAudio: storedAudioIds.has(nextId) || existingRecord?.hasStoredAudio || undefined,
       sentences: timed,
@@ -1082,6 +1092,7 @@ export function AudioTranscriptView({
         sourceType: transcriptSource,
         engine: transcriptEngine,
         sourceUrl: transcriptSourceUrl,
+        sourceTag: transcriptSourceTag ?? existingRecord?.sourceTag,
         coverage: transcriptCoverage,
         hasStoredAudio:
           storedAudioIds.has(activeRecordId) || existingRecord?.hasStoredAudio || undefined,
@@ -1144,6 +1155,7 @@ export function AudioTranscriptView({
           sourceType: transcriptSource,
           engine: transcriptEngine,
           sourceUrl: transcriptSourceUrl,
+          sourceTag: transcriptSourceTag ?? existingRecord?.sourceTag,
           coverage: transcriptCoverage,
           hasStoredAudio:
             storedAudioIds.has(activeRecordId) || existingRecord?.hasStoredAudio || undefined,
@@ -1176,6 +1188,7 @@ export function AudioTranscriptView({
     setTranscriptSource(record.sourceType);
     setTranscriptEngine(record.engine);
     setTranscriptSourceUrl(record.sourceUrl);
+    setTranscriptSourceTag(record.sourceTag);
     setTranscriptCoverage(record.coverage);
     setSentences(record.sentences.map((s) => ({ ...s, startSec: undefined, endSec: undefined })));
     setIsEditingTranscript(false);
@@ -1189,6 +1202,13 @@ export function AudioTranscriptView({
     }
 
     void restoreAudioForRecord(record, { updateStatus: true });
+  };
+
+  const openRecordById = (recordId: string) => {
+    const found = historyRef.current.find((item) => item.id === recordId);
+    if (found) {
+      loadFromHistory(found);
+    }
   };
 
   const deleteHistoryRecord = (id: string) => {
@@ -1207,6 +1227,7 @@ export function AudioTranscriptView({
       setSentences([]);
       setTranscriptTitle('');
       setTranscriptSourceUrl(undefined);
+      setTranscriptSourceTag(undefined);
       setTranscriptCoverage(undefined);
       setStatusMessage(null);
       setAudioStorageNotice(null);
@@ -1355,6 +1376,7 @@ export function AudioTranscriptView({
       setTranscriptSource('youtube');
       setTranscriptEngine(engine);
       setTranscriptSourceUrl(sourceUrl);
+      setTranscriptSourceTag(undefined);
       setTranscriptCoverage(undefined);
       setSentences([]);
 
@@ -1972,6 +1994,49 @@ export function AudioTranscriptView({
       ) : (
         /* From YouTube Tab */
         <div className="space-y-6">
+          {/* Three-Mode Switcher: Single Video / Playlist / Bulk Paste */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div
+              role="tablist"
+              aria-label="طريقة الاستيراد من يوتيوب"
+              className="inline-flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1 max-w-full"
+            >
+              {(
+                [
+                  { id: 'single', label: 'فيديو واحد', icon: Youtube },
+                  { id: 'playlist', label: 'قائمة تشغيل', icon: ListVideo },
+                  { id: 'bulk', label: 'لصق جماعي', icon: ClipboardPaste },
+                ] as const
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const active = youtubeMode === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => {
+                      setYoutubeMode(tab.id);
+                      setErrorMessage(null);
+                      setErrorDetails(null);
+                    }}
+                    className={`inline-flex min-h-10 items-center gap-2 rounded-lg px-3.5 sm:px-4 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      active
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {youtubeMode === 'single' && (
+            <>
           <section className="rounded-2xl border border-slate-200 bg-white p-6 sm:p-7 space-y-5">
             <div className="space-y-1">
               <h2 className="text-lg font-bold text-slate-900">استخراج النص من رابط يوتيوب</h2>
@@ -2111,6 +2176,21 @@ export function AudioTranscriptView({
               </div>
             </section>
           )}
+            </>
+          )}
+
+          {/* Playlist & Bulk-Paste Batch Importer (kept mounted so active queue/loaded lists persist across mode switches) */}
+          <div className={youtubeMode === 'single' ? 'hidden' : ''}>
+            <YouTubeBatchImporter
+              mode={youtubeMode === 'bulk' ? 'bulk' : 'playlist'}
+              userApiKey={userApiKey}
+              onRequestApiKey={onRequestApiKey}
+              onRecordImported={upsertHistoryRecord}
+              onOpenImportedRecord={openRecordById}
+              onAwardXp={onAwardXp}
+              onGeminiModelUsed={(model) => setActiveGeminiModel(model)}
+            />
+          </div>
         </div>
       )}
 
@@ -2410,6 +2490,11 @@ export function AudioTranscriptView({
               <h2 className="text-xl font-bold text-slate-900">
                 {transcriptTitle || 'النص الإنجليزي المفرّغ'}
               </h2>
+              {transcriptSourceTag && (
+                <p className="text-xs font-medium text-teal-800">
+                  المصدر: {transcriptSourceTag}
+                </p>
+              )}
               {transcriptSource === 'youtube' && transcriptCoverage && (
                 <p
                   className={`inline-flex items-center gap-1.5 text-xs font-semibold tabular-nums ${
@@ -2694,6 +2779,12 @@ export function AudioTranscriptView({
                     </p>
                     <p className="text-xs text-slate-500 tabular-nums mt-0.5">
                       {rec.sourceType === 'youtube' ? 'فيديو يوتيوب' : 'مقطع صوتي'}
+                      {rec.sourceTag && (
+                        <>
+                          <span className="mx-2 text-slate-300">·</span>
+                          <span className="text-teal-800 font-medium">{rec.sourceTag}</span>
+                        </>
+                      )}
                       <span className="mx-2 text-slate-300">·</span>
                       {rec.sentences.length} جملة
                       {storedAudioIds.has(rec.id) && (

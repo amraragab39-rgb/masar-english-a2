@@ -71,6 +71,7 @@ export interface SavedTranscriptRecord {
   sourceType: 'upload' | 'record' | 'speech' | 'youtube';
   engine: 'gemini' | 'webspeech' | 'manual' | 'youtube-captions' | 'youtube-gemini' | 'pasted';
   sourceUrl?: string;
+  sourceTag?: string;
   coverage?: TranscriptCoverageInfo;
   hasStoredAudio?: boolean;
   sentences: TranscriptSentence[];

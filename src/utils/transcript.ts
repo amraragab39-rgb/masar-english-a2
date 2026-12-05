@@ -1,6 +1,11 @@
 import { TranscriptSentence } from '../types/learning';
 
 const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const YOUTUBE_PLAYLIST_ID_RE = /^[A-Za-z0-9_-]{10,120}$/;
+
+export function getYouTubeThumbnailUrl(videoId: string): string {
+  return `https://i.ytimg.com/vi/${encodeURIComponent(videoId)}/mqdefault.jpg`;
+}
 
 export function extractYouTubeVideoId(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
@@ -44,6 +49,94 @@ export function extractYouTubeVideoId(rawUrl: string): string | null {
     return id;
   }
   return null;
+}
+
+const YOUTUBE_RAW_PLAYLIST_ID_RE = /^(?:PL|UU|LL|FL|OLAK5uy_|RD|WL|TL|EL|CL)[A-Za-z0-9_-]{10,110}$/;
+
+export function extractYouTubePlaylistId(rawInput: string): string | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed || trimmed.length > 1000) return null;
+
+  if (!/[\s/.:?#]/.test(trimmed) && YOUTUBE_RAW_PLAYLIST_ID_RE.test(trimmed)) {
+    return trimmed;
+  }
+
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+  if (
+    host !== 'youtube.com' &&
+    host !== 'm.youtube.com' &&
+    host !== 'music.youtube.com' &&
+    host !== 'youtube-nocookie.com' &&
+    host !== 'youtu.be'
+  ) {
+    return null;
+  }
+
+  const listParam = parsed.searchParams.get('list')?.trim() ?? '';
+  return YOUTUBE_PLAYLIST_ID_RE.test(listParam) ? listParam : null;
+}
+
+export interface BulkYouTubeParseResult {
+  validIds: string[];
+  duplicatesRemoved: number;
+  invalidCount: number;
+}
+
+export function parseBulkYouTubeVideoUrls(rawText: string): BulkYouTubeParseResult {
+  const seen = new Set<string>();
+  const validIds: string[] = [];
+  let duplicatesRemoved = 0;
+  let invalidCount = 0;
+
+  // Match URL-like tokens (with or without protocol) across lines or mixed prose
+  const urlTokenRegex =
+    /(?:https?:\/\/)?(?:(?:www|m|music)\.)?(?:youtube(?:-nocookie)?\.com|youtu\.be)\/[^\s<>"'()[\]{},;]+/gi;
+
+  const matchedTokens = rawText.match(urlTokenRegex) ?? [];
+
+  if (matchedTokens.length > 0) {
+    for (const rawToken of matchedTokens) {
+      const cleaned = rawToken.replace(/[.,!?;:)\]]+$/, '');
+      const id = extractYouTubeVideoId(cleaned);
+      if (!id) {
+        invalidCount += 1;
+        continue;
+      }
+      if (seen.has(id)) {
+        duplicatesRemoved += 1;
+      } else {
+        seen.add(id);
+        validIds.push(id);
+      }
+    }
+  } else {
+    // Fallback line-by-line check for non-URL tokens so invalid entries are counted accurately
+    const lines = rawText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    for (const line of lines) {
+      const id = extractYouTubeVideoId(line);
+      if (!id) {
+        invalidCount += 1;
+      } else if (seen.has(id)) {
+        duplicatesRemoved += 1;
+      } else {
+        seen.add(id);
+        validIds.push(id);
+      }
+    }
+  }
+
+  return { validIds, duplicatesRemoved, invalidCount };
 }
 
 export function cleanPastedTranscriptText(raw: string): string {
