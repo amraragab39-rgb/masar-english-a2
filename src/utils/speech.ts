@@ -1,12 +1,19 @@
 import { GeminiTtsVoice } from '../types/learning';
 import { loadUserSettings } from './levelSettings';
-import { getCachedTtsClip, saveCachedTtsClip } from './ttsCache';
+import {
+  buildTtsVoiceTextKey,
+  getCachedTtsClip,
+  normalizeTtsCacheText,
+  saveCachedTtsClip,
+} from './ttsCache';
 import { callUserGeminiTts, getUserGeminiApiKey } from './userGemini';
 
 export interface SpeakOptions {
   rate?: number;
   voice?: GeminiTtsVoice;
   forceGemini?: boolean;
+  loop?: boolean;
+  onSessionStart?: (sessionId: number) => void;
   onLoadingChange?: (loading: boolean) => void;
   onStart?: () => void;
   onEnd?: () => void;
@@ -17,11 +24,22 @@ export interface SpeakSequenceOptions extends SpeakOptions {
   onSentenceStart?: (index: number) => void;
 }
 
+interface GeminiClipResult {
+  blob: Blob;
+  mimeType: string;
+  model: string;
+  fromCache: boolean;
+}
+
 const ACTIVE_TTS_MODEL_STORAGE_KEY = 'masar_tts_active_model_v1';
 const TEMPORARY_FALLBACK_NOTICE_AR =
   'بنستخدم صوت الجهاز مؤقتاً لأن صوت Gemini غير متاح حالياً';
 const NO_KEY_FALLBACK_NOTICE_AR =
   'بنستخدم صوت الجهاز حالياً — أضف مفتاح Gemini المجاني من الإعدادات لتفعيل الصوت شبه البشري';
+
+const MAX_MEMORY_TTS_CLIPS = 45;
+const DEFAULT_PREFETCH_MAX_ITEMS = 20;
+const DEFAULT_PREFETCH_CONCURRENCY = 2;
 
 let activePlaybackSessionId = 0;
 let activeAudioElement: HTMLAudioElement | null = null;
@@ -29,11 +47,81 @@ let activeAudioObjectUrl: string | null = null;
 let activeAbortController: AbortController | null = null;
 let cachedActiveTtsModel: string | null = null;
 
+// Fast in-memory LRU cache for recently fetched/prefetched Gemini audio clips
+const memoryClipCache = new Map<string, { blob: Blob; mimeType: string; model: string }>();
+
+// Deduplicate in-flight Gemini TTS network requests by (voice + normalized text)
+interface InFlightFetchEntry {
+  promise: Promise<GeminiClipResult>;
+  controller: AbortController;
+  refCount: number;
+}
+const inFlightGeminiFetches = new Map<string, InFlightFetchEntry>();
+
+// User-priority gate: pause background prefetch workers while a user-initiated TTS fetch is active
+let userFetchInFlightCount = 0;
+const userPriorityWaiters = new Set<() => void>();
+
+// Global playback-session listeners (so active play/loop buttons reset immediately on stop or switch)
+type PlaybackSessionListener = (sessionId: number) => void;
+const playbackSessionListeners = new Set<PlaybackSessionListener>();
+
 // Global subtle fallback notice subscription (for App-level banner/toast)
 type FallbackNoticeListener = (message: string | null) => void;
 const fallbackNoticeListeners = new Set<FallbackNoticeListener>();
 let currentFallbackNotice: string | null = null;
 let fallbackNoticeTimer: number | null = null;
+
+function rememberMemoryClip(
+  voiceTextKey: string,
+  clip: { blob: Blob; mimeType: string; model: string }
+): void {
+  if (memoryClipCache.has(voiceTextKey)) {
+    memoryClipCache.delete(voiceTextKey);
+  }
+  memoryClipCache.set(voiceTextKey, clip);
+  while (memoryClipCache.size > MAX_MEMORY_TTS_CLIPS) {
+    const oldestKey = memoryClipCache.keys().next().value;
+    if (!oldestKey) break;
+    memoryClipCache.delete(oldestKey);
+  }
+}
+
+function getMemoryClip(
+  voiceTextKey: string
+): { blob: Blob; mimeType: string; model: string } | null {
+  const found = memoryClipCache.get(voiceTextKey);
+  if (!found) return null;
+  // Refresh LRU recency
+  memoryClipCache.delete(voiceTextKey);
+  memoryClipCache.set(voiceTextKey, found);
+  return found;
+}
+
+function notifyUserPriorityWaiters(): void {
+  if (userFetchInFlightCount > 0) return;
+  const waiters = Array.from(userPriorityWaiters);
+  userPriorityWaiters.clear();
+  waiters.forEach((fn) => fn());
+}
+
+function waitForUserIdle(signal?: AbortSignal): Promise<void> {
+  if (userFetchInFlightCount <= 0 || signal?.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onResume = () => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    };
+    const onAbort = () => {
+      userPriorityWaiters.delete(onResume);
+      resolve();
+    };
+    userPriorityWaiters.add(onResume);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 function readStoredActiveTtsModel(): string | null {
   if (cachedActiveTtsModel) return cachedActiveTtsModel;
@@ -65,6 +153,28 @@ function rememberActiveTtsModel(model: string): void {
 
 export function getLastVerifiedTtsModel(): string | null {
   return readStoredActiveTtsModel();
+}
+
+export function getActivePlaybackSessionId(): number {
+  return activePlaybackSessionId;
+}
+
+export function subscribePlaybackSession(listener: PlaybackSessionListener): () => void {
+  playbackSessionListeners.add(listener);
+  return () => {
+    playbackSessionListeners.delete(listener);
+  };
+}
+
+function notifyPlaybackSessionListeners(): void {
+  const current = activePlaybackSessionId;
+  playbackSessionListeners.forEach((listener) => {
+    try {
+      listener(current);
+    } catch {
+      // Ignore listener errors
+    }
+  });
 }
 
 function setFallbackNotice(message: string | null): void {
@@ -156,6 +266,7 @@ export function stopSpeaking(): void {
       // Ignore synthesis cancel errors
     }
   }
+  notifyPlaybackSessionListeners();
 }
 
 function splitLongTextIntoShortClips(text: string): string[] {
@@ -203,13 +314,20 @@ function playWithDeviceVoiceAsync(
         utterance.voice = voice;
       }
 
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+
       utterance.onstart = () => {
         if (sessionId === activePlaybackSessionId) {
           onStart?.();
         }
       };
-      utterance.onend = () => resolve(sessionId === activePlaybackSessionId);
-      utterance.onerror = () => resolve(false);
+      utterance.onend = () => finish(sessionId === activePlaybackSessionId);
+      utterance.onerror = () => finish(false);
 
       window.speechSynthesis.speak(utterance);
     } catch {
@@ -218,19 +336,70 @@ function playWithDeviceVoiceAsync(
   });
 }
 
+function attachToPromiseWithSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  onCallerAbort: () => void
+): Promise<T> {
+  if (signal.aborted) {
+    onCallerAbort();
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const handleAbort = () => {
+      onCallerAbort();
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+
+    signal.addEventListener('abort', handleAbort, { once: true });
+
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', handleAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', handleAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function fetchOrLoadGeminiClip(
   text: string,
   voice: GeminiTtsVoice,
-  signal: AbortSignal
-): Promise<{ blob: Blob; mimeType: string; model: string; fromCache: boolean }> {
+  signal: AbortSignal,
+  priority: 'user' | 'prefetch' = 'user'
+): Promise<GeminiClipResult> {
+  const normText = normalizeTtsCacheText(text);
+  const voiceTextKey = buildTtsVoiceTextKey(normText, voice);
+
+  // 0. Check fast in-memory clip cache first (instant replay for prefetched/recent items)
+  const memCached = getMemoryClip(voiceTextKey);
+  if (memCached && memCached.blob.size > 0) {
+    return {
+      blob: memCached.blob,
+      mimeType: memCached.mimeType,
+      model: memCached.model,
+      fromCache: true,
+    };
+  }
+
   const preferredModel = readStoredActiveTtsModel();
 
   // 1. Check IndexedDB on-device cache FIRST (zero API call on replay!)
-  const cached = await getCachedTtsClip(text, voice, preferredModel);
+  const cached = await getCachedTtsClip(normText, voice, preferredModel);
   if (cached && cached.blob.size > 0) {
     if (cached.model) {
       rememberActiveTtsModel(cached.model);
     }
+    rememberMemoryClip(voiceTextKey, {
+      blob: cached.blob,
+      mimeType: cached.mimeType,
+      model: cached.model,
+    });
     return {
       blob: cached.blob,
       mimeType: cached.mimeType,
@@ -243,34 +412,235 @@ async function fetchOrLoadGeminiClip(
     throw new DOMException('Aborted', 'AbortError');
   }
 
-  // 2. BYOK-only: call Google Gemini TTS directly with the visitor's own API key
+  // 2. If another caller (prefetch or tap) is already fetching this exact clip, join it!
+  const existing = inFlightGeminiFetches.get(voiceTextKey);
+  if (existing) {
+    existing.refCount += 1;
+    let released = false;
+    const releaseRef = () => {
+      if (released) return;
+      released = true;
+      existing.refCount -= 1;
+      if (existing.refCount <= 0) {
+        existing.controller.abort();
+      }
+    };
+
+    if (priority === 'user') {
+      userFetchInFlightCount += 1;
+    }
+
+    try {
+      const result = await attachToPromiseWithSignal(existing.promise, signal, releaseRef);
+      return result;
+    } finally {
+      if (priority === 'user') {
+        userFetchInFlightCount = Math.max(0, userFetchInFlightCount - 1);
+        notifyUserPriorityWaiters();
+      }
+    }
+  }
+
+  // 3. BYOK-only: call Google Gemini TTS directly with the visitor's own API key
   const userApiKey = getUserGeminiApiKey();
   if (!userApiKey) {
     throw new Error('PERSONAL_KEY_REQUIRED');
   }
 
-  const result = await callUserGeminiTts({
-    apiKey: userApiKey,
-    text,
-    voice,
-    signal,
+  const fetchController = new AbortController();
+  const networkPromise: Promise<GeminiClipResult> = (async () => {
+    const result = await callUserGeminiTts({
+      apiKey: userApiKey,
+      text: normText,
+      voice,
+      signal: fetchController.signal,
+    });
+    const blob = result.blob;
+    const mimeType = result.mimeType;
+    const model = result.model;
+
+    rememberActiveTtsModel(model);
+    rememberMemoryClip(voiceTextKey, { blob, mimeType, model });
+
+    // Persist to IndexedDB cache asynchronously (non-blocking for instant playback)
+    void saveCachedTtsClip({
+      text: normText,
+      voice,
+      model,
+      blob,
+      mimeType,
+    });
+
+    return { blob, mimeType, model, fromCache: false };
+  })().finally(() => {
+    if (inFlightGeminiFetches.get(voiceTextKey)?.controller === fetchController) {
+      inFlightGeminiFetches.delete(voiceTextKey);
+    }
   });
-  const blob = result.blob;
-  const mimeType = result.mimeType;
-  const model = result.model;
 
-  rememberActiveTtsModel(model);
+  const entry: InFlightFetchEntry = {
+    promise: networkPromise,
+    controller: fetchController,
+    refCount: 1,
+  };
+  inFlightGeminiFetches.set(voiceTextKey, entry);
 
-  // 3. Persist to IndexedDB cache asynchronously (non-blocking for instant playback)
-  void saveCachedTtsClip({
-    text,
-    voice,
-    model,
-    blob,
-    mimeType,
-  });
+  let released = false;
+  const releaseRef = () => {
+    if (released) return;
+    released = true;
+    entry.refCount -= 1;
+    if (entry.refCount <= 0) {
+      entry.controller.abort();
+    }
+  };
 
-  return { blob, mimeType, model, fromCache: false };
+  if (priority === 'user') {
+    userFetchInFlightCount += 1;
+  }
+
+  try {
+    return await attachToPromiseWithSignal(networkPromise, signal, releaseRef);
+  } finally {
+    if (priority === 'user') {
+      userFetchInFlightCount = Math.max(0, userFetchInFlightCount - 1);
+      notifyUserPriorityWaiters();
+    }
+  }
+}
+
+/**
+ * Background TTS prefetch for visible playable items on a screen.
+ * - Runs ONLY when Gemini TTS is enabled AND a personal Gemini API key is saved.
+ * - Prefetches at most `maxItems` (default 20) items with at most `concurrency` (default 2) in flight.
+ * - Skips any item already cached in memory or IndexedDB.
+ * - Yields to user-initiated TTS taps so prefetching never slows down or blocks the user.
+ * - Returns a cancel function that immediately stops prefetching on unmount / navigation.
+ */
+export function prefetchEnglishTtsItems(
+  texts: string[],
+  options: { maxItems?: number; concurrency?: number; signal?: AbortSignal } = {}
+): () => void {
+  if (typeof window === 'undefined' || texts.length === 0) {
+    return () => {};
+  }
+
+  const settings = loadUserSettings();
+  if (!settings.geminiTtsEnabled || !getUserGeminiApiKey()) {
+    return () => {};
+  }
+
+  const voice = settings.geminiTtsVoice;
+  const maxItems = Math.max(1, Math.min(DEFAULT_PREFETCH_MAX_ITEMS, options.maxItems ?? DEFAULT_PREFETCH_MAX_ITEMS));
+  const concurrency = Math.max(
+    1,
+    Math.min(DEFAULT_PREFETCH_CONCURRENCY, options.concurrency ?? DEFAULT_PREFETCH_CONCURRENCY)
+  );
+
+  // Normalize, expand long items the same way speakEnglish does, deduplicate, and cap at 20
+  const seen = new Set<string>();
+  const queue: string[] = [];
+  for (const raw of texts) {
+    if (queue.length >= maxItems) break;
+    const clips = splitLongTextIntoShortClips(raw);
+    for (const clip of clips) {
+      if (queue.length >= maxItems) break;
+      const key = buildTtsVoiceTextKey(clip, voice);
+      if (!seen.has(key)) {
+        seen.add(key);
+        queue.push(clip);
+      }
+    }
+  }
+
+  if (queue.length === 0) {
+    return () => {};
+  }
+
+  const controller = new AbortController();
+  const externalSignal = options.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      return () => {};
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  let cursor = 0;
+  let stopQueue = false;
+
+  const runWorker = async () => {
+    while (!stopQueue && !controller.signal.aborted) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= queue.length) break;
+
+      const clipText = queue[idx];
+      const currentSettings = loadUserSettings();
+      if (!currentSettings.geminiTtsEnabled || !getUserGeminiApiKey()) {
+        stopQueue = true;
+        break;
+      }
+
+      const activeVoice = currentSettings.geminiTtsVoice;
+      const voiceTextKey = buildTtsVoiceTextKey(clipText, activeVoice);
+
+      // Fast skip if already in memory cache
+      if (memoryClipCache.has(voiceTextKey)) {
+        continue;
+      }
+
+      // Skip if already stored in IndexedDB (without invoking API)
+      const preferredModel = readStoredActiveTtsModel();
+      const cached = await getCachedTtsClip(clipText, activeVoice, preferredModel);
+      if (controller.signal.aborted || stopQueue) break;
+      if (cached && cached.blob.size > 0) {
+        if (cached.model) rememberActiveTtsModel(cached.model);
+        rememberMemoryClip(voiceTextKey, {
+          blob: cached.blob,
+          mimeType: cached.mimeType,
+          model: cached.model,
+        });
+        continue;
+      }
+
+      // Always yield while a user tap-to-play fetch is in flight
+      if (userFetchInFlightCount > 0) {
+        await waitForUserIdle(controller.signal);
+        if (controller.signal.aborted || stopQueue) break;
+      }
+
+      try {
+        await fetchOrLoadGeminiClip(clipText, activeVoice, controller.signal, 'prefetch');
+      } catch (err: unknown) {
+        if (controller.signal.aborted) break;
+        // Stop prefetching quietly on missing/invalid key or quota exhaustion
+        const msg = err instanceof Error ? err.message : '';
+        if (
+          msg === 'PERSONAL_KEY_REQUIRED' ||
+          /مفتاح|غير صالح|الحصة|quota|API key/i.test(msg)
+        ) {
+          stopQueue = true;
+          break;
+        }
+        // For transient single-item errors, silently skip and continue
+      }
+    }
+  };
+
+  const workerCount = Math.min(concurrency, queue.length);
+  for (let w = 0; w < workerCount; w += 1) {
+    void runWorker();
+  }
+
+  return () => {
+    stopQueue = true;
+    controller.abort();
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  };
 }
 
 function playAudioBlobAsync(
@@ -291,7 +661,7 @@ function playAudioBlobAsync(
     activeAudioObjectUrl = objectUrl;
     activeAudioElement = audio;
 
-    // Preserve natural Gemini cadence near 1.0 while honoring slow mode (e.g. 0.68) and A1 pace (0.88)
+    // Preserve natural Gemini cadence near 1.0 while honoring slow mode (e.g. 0.68), 0.75x speed, and A1 pace (0.88)
     const effectiveRate =
       rate < 0.92 || rate > 1.02 ? Math.max(0.55, Math.min(1.5, rate)) : 1.0;
     audio.playbackRate = effectiveRate;
@@ -349,7 +719,8 @@ function playAudioBlobAsync(
 
 /**
  * Plays an ordered list of short English sentences/clips one by one.
- * Uses Gemini TTS + IndexedDB cache (prefetching the next sentence for smooth transitions),
+ * Supports optional continuous looping (`options.loop = true`) for both Gemini TTS and device voice.
+ * Uses Gemini TTS + memory/IndexedDB cache (prefetching the next sentence for smooth transitions),
  * and falls back automatically to device speechSynthesis with a subtle notice if Gemini fails.
  */
 export function speakEnglishSequence(
@@ -367,6 +738,8 @@ export function speakEnglishSequence(
 
   stopSpeaking();
   const sessionId = activePlaybackSessionId;
+  options.onSessionStart?.(sessionId);
+
   const controller = new AbortController();
   activeAbortController = controller;
 
@@ -374,83 +747,116 @@ export function speakEnglishSequence(
   const useGemini = options.forceGemini ?? settings.geminiTtsEnabled;
   const voice: GeminiTtsVoice = options.voice ?? settings.geminiTtsVoice;
   const rate = options.rate ?? 0.95;
+  const shouldLoop = Boolean(options.loop);
+
+  // Instant tap feedback: show loading state synchronously BEFORE any async IndexedDB/network await
+  const firstClipKey = buildTtsVoiceTextKey(cleanedList[0], voice);
+  const firstClipInMemory = memoryClipCache.has(firstClipKey);
+  if (useGemini && Boolean(getUserGeminiApiKey()) && !firstClipInMemory) {
+    options.onLoadingChange?.(true);
+  }
 
   void (async () => {
     let hasTriggeredStart = false;
     let skipGeminiForSequence = false;
-    let prefetchedNext: Promise<{
-      blob: Blob;
-      mimeType: string;
-      model: string;
-      fromCache: boolean;
-    }> | null = null;
+    let prefetchedNext: Promise<GeminiClipResult> | null = null;
     let prefetchedIndex = -1;
+    const sessionBlobs: (Blob | null)[] = cleanedList.map(() => null);
 
     try {
-      for (let i = 0; i < cleanedList.length; i += 1) {
-        if (sessionId !== activePlaybackSessionId) return;
+      do {
+        for (let i = 0; i < cleanedList.length; i += 1) {
+          if (sessionId !== activePlaybackSessionId) return;
 
-        const clipText = cleanedList[i];
-        let playedOk = false;
+          const clipText = cleanedList[i];
+          let playedOk = false;
 
-        if (useGemini && !skipGeminiForSequence) {
-          try {
-            const clipPromise =
-              prefetchedNext && prefetchedIndex === i
-                ? prefetchedNext
-                : fetchOrLoadGeminiClip(clipText, voice, controller.signal);
-
-            if (!prefetchedNext || prefetchedIndex !== i) {
-              options.onLoadingChange?.(true);
-            }
-
-            const clip = await clipPromise;
-            options.onLoadingChange?.(false);
-
-            if (sessionId !== activePlaybackSessionId) return;
-
-            // Clear any earlier temporary fallback notice once Gemini succeeds
-            if (currentFallbackNotice) {
-              setFallbackNotice(null);
-            }
-
-            // Start prefetching the next sentence quietly while this one plays
-            if (i + 1 < cleanedList.length) {
-              prefetchedIndex = i + 1;
-              prefetchedNext = fetchOrLoadGeminiClip(
-                cleanedList[i + 1],
-                voice,
-                controller.signal
-              ).catch(() => {
-                prefetchedIndex = -1;
-                return Promise.reject(new Error('prefetch_failed'));
+          if (useGemini && !skipGeminiForSequence) {
+            const existingBlob = sessionBlobs[i];
+            if (existingBlob) {
+              // Instant loop replay from in-memory Blob (zero re-fetch, zero delay)
+              options.onLoadingChange?.(false);
+              options.onSentenceStart?.(i);
+              playedOk = await playAudioBlobAsync(existingBlob, rate, sessionId, () => {
+                if (!hasTriggeredStart) {
+                  hasTriggeredStart = true;
+                  options.onStart?.();
+                }
               });
             } else {
-              prefetchedNext = null;
-              prefetchedIndex = -1;
-            }
+              try {
+                const isNextPrefetched = Boolean(prefetchedNext && prefetchedIndex === i);
+                if (!isNextPrefetched && !memoryClipCache.has(buildTtsVoiceTextKey(clipText, voice))) {
+                  options.onLoadingChange?.(true);
+                }
 
-            options.onSentenceStart?.(i);
-            playedOk = await playAudioBlobAsync(clip.blob, rate, sessionId, () => {
-              if (!hasTriggeredStart) {
-                hasTriggeredStart = true;
-                options.onStart?.();
+                const clipPromise = isNextPrefetched
+                  ? prefetchedNext!
+                  : fetchOrLoadGeminiClip(clipText, voice, controller.signal, 'user');
+
+                const clip = await clipPromise;
+                options.onLoadingChange?.(false);
+
+                if (sessionId !== activePlaybackSessionId) return;
+
+                sessionBlobs[i] = clip.blob;
+
+                // Clear any earlier temporary fallback notice once Gemini succeeds
+                if (currentFallbackNotice) {
+                  setFallbackNotice(null);
+                }
+
+                // Start prefetching the next sentence quietly while this one plays
+                if (i + 1 < cleanedList.length && !sessionBlobs[i + 1]) {
+                  prefetchedIndex = i + 1;
+                  prefetchedNext = fetchOrLoadGeminiClip(
+                    cleanedList[i + 1],
+                    voice,
+                    controller.signal,
+                    'user'
+                  ).catch(() => {
+                    prefetchedIndex = -1;
+                    return Promise.reject(new Error('prefetch_failed'));
+                  });
+                } else {
+                  prefetchedNext = null;
+                  prefetchedIndex = -1;
+                }
+
+                options.onSentenceStart?.(i);
+                playedOk = await playAudioBlobAsync(clip.blob, rate, sessionId, () => {
+                  if (!hasTriggeredStart) {
+                    hasTriggeredStart = true;
+                    options.onStart?.();
+                  }
+                });
+              } catch (err) {
+                options.onLoadingChange?.(false);
+                if (controller.signal.aborted || sessionId !== activePlaybackSessionId) {
+                  return;
+                }
+                const missingKey =
+                  err instanceof Error && err.message === 'PERSONAL_KEY_REQUIRED';
+                if (missingKey) {
+                  skipGeminiForSequence = true;
+                  setFallbackNotice(NO_KEY_FALLBACK_NOTICE_AR);
+                } else {
+                  // Gemini TTS failed after retries -> automatic fallback to device voice + subtle note
+                  skipGeminiForSequence = true;
+                  setFallbackNotice(TEMPORARY_FALLBACK_NOTICE_AR);
+                }
+                options.onSentenceStart?.(i);
+                playedOk = await playWithDeviceVoiceAsync(clipText, rate, sessionId, () => {
+                  if (!hasTriggeredStart) {
+                    hasTriggeredStart = true;
+                    options.onStart?.();
+                  }
+                });
               }
-            });
-          } catch (err) {
+            }
+          } else {
+            // User toggled Gemini voice OFF (or no personal key for remaining clips) -> device speechSynthesis
             options.onLoadingChange?.(false);
-            if (controller.signal.aborted || sessionId !== activePlaybackSessionId) {
-              return;
-            }
-            const missingKey =
-              err instanceof Error && err.message === 'PERSONAL_KEY_REQUIRED';
-            if (missingKey) {
-              skipGeminiForSequence = true;
-              setFallbackNotice(NO_KEY_FALLBACK_NOTICE_AR);
-            } else {
-              // Gemini TTS failed after retries -> automatic fallback to device voice + subtle note
-              setFallbackNotice(TEMPORARY_FALLBACK_NOTICE_AR);
-            }
             options.onSentenceStart?.(i);
             playedOk = await playWithDeviceVoiceAsync(clipText, rate, sessionId, () => {
               if (!hasTriggeredStart) {
@@ -459,35 +865,27 @@ export function speakEnglishSequence(
               }
             });
           }
-        } else {
-          // User toggled Gemini voice OFF (or no personal key for remaining clips) -> device speechSynthesis
-          options.onSentenceStart?.(i);
-          playedOk = await playWithDeviceVoiceAsync(clipText, rate, sessionId, () => {
-            if (!hasTriggeredStart) {
-              hasTriggeredStart = true;
-              options.onStart?.();
-            }
-          });
-        }
 
-        if (sessionId !== activePlaybackSessionId) return;
+          if (sessionId !== activePlaybackSessionId) return;
 
-        if (!playedOk && useGemini) {
-          // If HTML Audio playback failed unexpectedly, fall back to device voice once
-          setFallbackNotice(TEMPORARY_FALLBACK_NOTICE_AR);
-          playedOk = await playWithDeviceVoiceAsync(clipText, rate, sessionId, () => {
-            if (!hasTriggeredStart) {
-              hasTriggeredStart = true;
-              options.onStart?.();
-            }
-          });
-        }
+          if (!playedOk && useGemini && !skipGeminiForSequence) {
+            // If HTML Audio playback failed unexpectedly, fall back to device voice
+            skipGeminiForSequence = true;
+            setFallbackNotice(TEMPORARY_FALLBACK_NOTICE_AR);
+            playedOk = await playWithDeviceVoiceAsync(clipText, rate, sessionId, () => {
+              if (!hasTriggeredStart) {
+                hasTriggeredStart = true;
+                options.onStart?.();
+              }
+            });
+          }
 
-        if (!playedOk && sessionId === activePlaybackSessionId) {
-          options.onError?.();
-          return;
+          if (!playedOk && sessionId === activePlaybackSessionId) {
+            options.onError?.();
+            return;
+          }
         }
-      }
+      } while (shouldLoop && sessionId === activePlaybackSessionId);
 
       if (sessionId === activePlaybackSessionId) {
         options.onEnd?.();

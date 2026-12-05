@@ -1,8 +1,10 @@
-import { ChangeEvent, DragEvent, FormEvent, useEffect, useRef, useState } from 'react';
+import { ChangeEvent, DragEvent, FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardPaste,
   Edit3,
   FileAudio,
@@ -27,6 +29,7 @@ import {
   TranscriptSentence,
 } from '../types/learning';
 import { SaveCandidate } from '../hooks/useLearningStore';
+import { useTtsPrefetch } from '../hooks/useTtsPrefetch';
 import {
   isSpeechRecognitionSupported,
   SpeechRecognitionInstance,
@@ -53,6 +56,7 @@ import {
   saveStoredAudioClip,
 } from '../utils/audioStorage';
 import { YouTubeBatchImporter } from './YouTubeBatchImporter';
+import { InlineExpandedTranscript } from './InlineExpandedTranscript';
 
 const TRANSCRIPTS_STORAGE_KEY = 'masar_a2_transcripts_v1';
 const ACTIVE_TRANSCRIPT_ID_KEY = 'masar_a2_active_transcript_id_v1';
@@ -271,6 +275,8 @@ export function AudioTranscriptView({
   const [history, setHistory] = useState<SavedTranscriptRecord[]>(
     () => initialRestoredRef.current?.history ?? []
   );
+  // Inline accordion expansion state for saved transcripts history list
+  const [expandedRecordId, setExpandedRecordId] = useState<string | null>(null);
   // IDs of transcripts that currently have a stored audio clip in IndexedDB
   const [storedAudioIds, setStoredAudioIds] = useState<Set<string>>(() => new Set());
   const [audioStorageNotice, setAudioStorageNotice] = useState<string | null>(null);
@@ -369,6 +375,7 @@ export function AudioTranscriptView({
     return () => {
       cancelled = true;
       isMountedRef.current = false;
+      stopSpeaking();
       if (timerRef.current) window.clearInterval(timerRef.current);
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         try {
@@ -381,6 +388,16 @@ export function AudioTranscriptView({
       liveRecRef.current?.abort();
     };
   }, [initialActive]);
+
+  // Background prefetch Gemini TTS for the active open transcript's first 20 sentences
+  const activeTranscriptPrefetchTexts = useMemo(
+    () => sentences.map((s) => s.english),
+    [sentences]
+  );
+  useTtsPrefetch(
+    activeTranscriptPrefetchTexts,
+    sentences.length > 0 && !isEditingTranscript && !expandedRecordId
+  );
 
   useEffect(() => {
     return () => {
@@ -1213,6 +1230,13 @@ export function AudioTranscriptView({
 
   const deleteHistoryRecord = (id: string) => {
     setHistory((prev) => prev.filter((item) => item.id !== id));
+    setExpandedRecordId((curr) => {
+      if (curr === id) {
+        stopSpeaking();
+        return null;
+      }
+      return curr;
+    });
     setStoredAudioIds((prev) => {
       if (!prev.has(id)) return prev;
       const next = new Set(prev);
@@ -1232,6 +1256,17 @@ export function AudioTranscriptView({
       setStatusMessage(null);
       setAudioStorageNotice(null);
     }
+  };
+
+  const toggleExpandHistoryRecord = (recordId: string) => {
+    setExpandedRecordId((curr) => {
+      if (curr === recordId) {
+        stopSpeaking();
+        return null;
+      }
+      stopSpeaking();
+      return recordId;
+    });
   };
 
   const clearLoadedAudio = () => {
@@ -2708,6 +2743,7 @@ export function AudioTranscriptView({
 
                         <SpeakButton
                           text={sentence.english}
+                          rate={playbackRate}
                           size="sm"
                           showSlow
                           labelAr={canPlayOriginal ? 'نطق واضح' : 'استمع'}
@@ -2743,14 +2779,15 @@ export function AudioTranscriptView({
         </section>
       )}
 
-      {/* Saved Transcripts History */}
+      {/* Saved Transcripts History — Inline Accordion Expansion */}
       {history.length > 0 && (
         <section className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="text-base font-bold text-slate-900">التفريغات النصية المحفوظة</h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                آخر النصوص التي فرّغتها أو عدّلتها في هذا المتصفح
+                اضغط على أي تفريغ لعرض جمله والاستماع لها وتكرارها في نفس المكان، أو اضغط «فتح»
+                للتعديل والترجمة الكاملة
               </p>
             </div>
           </div>
@@ -2758,82 +2795,119 @@ export function AudioTranscriptView({
           <div className="divide-y divide-slate-100">
             {history.map((rec) => {
               const isCurrent = rec.id === activeRecordId;
-              return (
-                <div
-                  key={rec.id}
-                  className="py-3.5 first:pt-0 last:pb-0 flex flex-wrap items-center justify-between gap-3"
-                >
-                  <button
-                    type="button"
-                    onClick={() => loadFromHistory(rec)}
-                    className="text-right w-full sm:w-auto sm:flex-1 sm:min-w-[200px] min-w-0 group cursor-pointer"
-                  >
-                    <p
-                      className={`text-sm font-semibold break-safe transition-colors ${
-                        isCurrent
-                          ? 'text-teal-700'
-                          : 'text-slate-900 group-hover:text-teal-700'
-                      }`}
-                    >
-                      {rec.title}
-                    </p>
-                    <p className="text-xs text-slate-500 tabular-nums mt-0.5">
-                      {rec.sourceType === 'youtube' ? 'فيديو يوتيوب' : 'مقطع صوتي'}
-                      {rec.sourceTag && (
-                        <>
-                          <span className="mx-2 text-slate-300">·</span>
-                          <span className="text-teal-800 font-medium">{rec.sourceTag}</span>
-                        </>
-                      )}
-                      <span className="mx-2 text-slate-300">·</span>
-                      {rec.sentences.length} جملة
-                      {storedAudioIds.has(rec.id) && (
-                        <>
-                          <span className="mx-2 text-slate-300">·</span>
-                          <span className="text-teal-700 font-medium">مع الصوت الأصلي</span>
-                        </>
-                      )}
-                      {rec.coverage && (
-                        <>
-                          <span className="mx-2 text-slate-300">·</span>
-                          <span
-                            className={
-                              rec.coverage.isComplete
-                                ? 'text-teal-700 font-medium'
-                                : 'text-amber-700 font-medium'
-                            }
-                          >
-                            {rec.coverage.isComplete
-                              ? 'الفيديو كاملًا'
-                              : `تغطية ${rec.coverage.coveredPercent}%`}
-                          </span>
-                        </>
-                      )}
-                      <span className="mx-2 text-slate-300">·</span>
-                      {new Date(rec.createdAt).toLocaleDateString('ar-EG', {
-                        month: 'short',
-                        day: 'numeric',
-                      })}
-                    </p>
-                  </button>
+              const isExpanded = expandedRecordId === rec.id;
+              const recordHasAudio = storedAudioIds.has(rec.id);
 
-                  <div className="flex items-center gap-2 shrink-0">
+              return (
+                <div key={rec.id} className="py-3.5 first:pt-0 last:pb-0">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
                     <button
                       type="button"
-                      onClick={() => loadFromHistory(rec)}
-                      className="min-h-9 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-teal-300 hover:text-teal-800 cursor-pointer whitespace-nowrap"
+                      onClick={() => toggleExpandHistoryRecord(rec.id)}
+                      aria-expanded={isExpanded}
+                      className="text-right w-full sm:w-auto sm:flex-1 sm:min-w-[200px] min-w-0 flex items-start gap-2.5 group cursor-pointer"
                     >
-                      فتح
+                      <span
+                        className={`mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+                          isExpanded
+                            ? 'border-teal-600 bg-teal-50 text-teal-700'
+                            : 'border-slate-200 bg-slate-50 text-slate-500 group-hover:border-teal-300 group-hover:text-teal-700'
+                        }`}
+                        aria-hidden="true"
+                      >
+                        {isExpanded ? (
+                          <ChevronUp className="w-4 h-4" />
+                        ) : (
+                          <ChevronDown className="w-4 h-4" />
+                        )}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span
+                          className={`block text-sm font-semibold break-safe transition-colors ${
+                            isExpanded || isCurrent
+                              ? 'text-teal-700'
+                              : 'text-slate-900 group-hover:text-teal-700'
+                          }`}
+                        >
+                          {rec.title}
+                        </span>
+                        <span className="block text-xs text-slate-500 tabular-nums mt-0.5">
+                          {rec.sourceType === 'youtube' ? 'فيديو يوتيوب' : 'مقطع صوتي'}
+                          {rec.sourceTag && (
+                            <>
+                              <span className="mx-2 text-slate-300">·</span>
+                              <span className="text-teal-800 font-medium">{rec.sourceTag}</span>
+                            </>
+                          )}
+                          <span className="mx-2 text-slate-300">·</span>
+                          {rec.sentences.length} جملة
+                          {recordHasAudio && (
+                            <>
+                              <span className="mx-2 text-slate-300">·</span>
+                              <span className="text-teal-700 font-medium">مع الصوت الأصلي</span>
+                            </>
+                          )}
+                          {rec.coverage && (
+                            <>
+                              <span className="mx-2 text-slate-300">·</span>
+                              <span
+                                className={
+                                  rec.coverage.isComplete
+                                    ? 'text-teal-700 font-medium'
+                                    : 'text-amber-700 font-medium'
+                                }
+                              >
+                                {rec.coverage.isComplete
+                                  ? 'الفيديو كاملًا'
+                                  : `تغطية ${rec.coverage.coveredPercent}%`}
+                              </span>
+                            </>
+                          )}
+                          <span className="mx-2 text-slate-300">·</span>
+                          {new Date(rec.createdAt).toLocaleDateString('ar-EG', {
+                            month: 'short',
+                            day: 'numeric',
+                          })}
+                        </span>
+                      </span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => deleteHistoryRecord(rec.id)}
-                      aria-label={`حذف تفريغ ${rec.title}`}
-                      className="inline-flex min-h-9 items-center justify-center rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-500 hover:border-red-200 hover:bg-red-50 hover:text-red-700 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExpandedRecordId(null);
+                          loadFromHistory(rec);
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                        }}
+                        className="min-h-9 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-teal-300 hover:text-teal-800 cursor-pointer whitespace-nowrap"
+                      >
+                        فتح
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteHistoryRecord(rec.id)}
+                        aria-label={`حذف تفريغ ${rec.title}`}
+                        className="inline-flex min-h-9 items-center justify-center rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-500 hover:border-red-200 hover:bg-red-50 hover:text-red-700 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
+
+                  {isExpanded && (
+                    <InlineExpandedTranscript
+                      record={rec}
+                      hasStoredAudio={recordHasAudio}
+                      isItemSaved={isItemSaved}
+                      onToggleSave={onToggleSave}
+                      onOpenFullView={() => {
+                        setExpandedRecordId(null);
+                        loadFromHistory(rec);
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                    />
+                  )}
                 </div>
               );
             })}

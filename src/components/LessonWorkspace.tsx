@@ -1,3 +1,4 @@
+import { useEffect, useMemo } from 'react';
 import {
   ArrowRight,
   BookOpen,
@@ -10,7 +11,9 @@ import {
 import { SKILL_META } from '../data/curriculum';
 import { LearningUnit, SkillKey } from '../types/learning';
 import { SaveCandidate } from '../hooks/useLearningStore';
+import { useTtsPrefetch } from '../hooks/useTtsPrefetch';
 import { CEFR_LEVEL_META, getUnitCefrLevel } from '../utils/levelSettings';
+import { stopSpeaking } from '../utils/speech';
 import { VocabularySection } from './VocabularySection';
 import { ListeningSection, ReadingSection } from './ListeningReadingSections';
 import { SpeakingSection, WritingSection } from './WritingSpeakingSections';
@@ -49,6 +52,35 @@ export function LessonWorkspace({
   const unitCefr = getUnitCefrLevel(unit);
   const unitCefrMeta = CEFR_LEVEL_META[unitCefr];
 
+  // Stop any playing/looping sentence when switching skills or leaving the lesson
+  useEffect(() => {
+    stopSpeaking();
+    return () => {
+      stopSpeaking();
+    };
+  }, [unit.id, activeSkill]);
+
+  // Background prefetch playable items for the currently open lesson skill (max 20, concurrency 2)
+  const lessonPrefetchTexts = useMemo(() => {
+    if (activeSkill === 'vocabulary') {
+      return unit.vocabulary.flatMap((v) =>
+        v.exampleEn ? [v.english, v.exampleEn] : [v.english]
+      );
+    }
+    if (activeSkill === 'listening') {
+      return unit.listening.map((item) => item.english);
+    }
+    if (activeSkill === 'reading') {
+      return unit.reading.sentences.map((s) => s.english);
+    }
+    if (activeSkill === 'writing') {
+      return unit.writing.map((w) => w.modelAnswerEn);
+    }
+    return unit.speaking.map((s) => s.english);
+  }, [unit, activeSkill]);
+
+  useTtsPrefetch(lessonPrefetchTexts, true);
+
   return (
     <div className="space-y-6">
       {/* Unit Header & Navigation */}
@@ -56,7 +88,10 @@ export function LessonWorkspace({
         <div className="flex flex-wrap items-center justify-between gap-4">
           <button
             type="button"
-            onClick={onBackToUnits}
+            onClick={() => {
+              stopSpeaking();
+              onBackToUnits();
+            }}
             className="inline-flex min-h-10 items-center gap-2 text-sm font-medium text-slate-600 hover:text-teal-700 transition-colors cursor-pointer whitespace-nowrap"
           >
             <ArrowRight className="w-4 h-4" />

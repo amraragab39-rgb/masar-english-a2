@@ -10,6 +10,7 @@ import {
   EyeOff,
   KeyRound,
   Loader2,
+  Repeat,
   RotateCcw,
   Snail,
   Sparkles,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import { CEFRLevel, DailyStoryRecord, SavedItem } from '../types/learning';
 import { SaveCandidate } from '../hooks/useLearningStore';
+import { useTtsPrefetch } from '../hooks/useTtsPrefetch';
 import { CEFR_LEVEL_META } from '../utils/levelSettings';
 import { getLocalDateKey } from '../utils/srs';
 import {
@@ -27,7 +29,12 @@ import {
   markDailyStoryCompleted,
   saveDailyStory,
 } from '../utils/dailyStoryStorage';
-import { speakEnglish, speakEnglishSequence, stopSpeaking } from '../utils/speech';
+import {
+  speakEnglish,
+  speakEnglishSequence,
+  stopSpeaking,
+  subscribePlaybackSession,
+} from '../utils/speech';
 import { callUserGeminiDailyStory } from '../utils/userGemini';
 import { SaveToggleButton, SpeakButton } from './ActionButtons';
 
@@ -84,17 +91,33 @@ export function DailyStoryView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showArabicTranslation, setShowArabicTranslation] = useState(false);
   const [activeSentenceId, setActiveSentenceId] = useState<string | null>(null);
+  const [loopingSentenceId, setLoopingSentenceId] = useState<string | null>(null);
+  const [loadingSentenceId, setLoadingSentenceId] = useState<string | null>(null);
   const [fullStoryPlayback, setFullStoryPlayback] = useState<'normal' | 'slow' | null>(null);
   const [fullStoryLoading, setFullStoryLoading] = useState<'normal' | 'slow' | null>(null);
 
   const generatingRef = useRef(false);
   const mountedRef = useRef(true);
   const autoPromptedKeyRef = useRef(false);
+  const ownedSessionIdRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
+    const unsubscribe = subscribePlaybackSession((sessionId) => {
+      if (ownedSessionIdRef.current !== null && ownedSessionIdRef.current !== sessionId) {
+        ownedSessionIdRef.current = null;
+        if (mountedRef.current) {
+          setActiveSentenceId(null);
+          setLoopingSentenceId(null);
+          setLoadingSentenceId(null);
+          setFullStoryPlayback(null);
+          setFullStoryLoading(null);
+        }
+      }
+    });
     return () => {
       mountedRef.current = false;
+      unsubscribe();
       stopSpeaking();
     };
   }, []);
@@ -121,6 +144,16 @@ export function DailyStoryView({
     () => stories.find((s) => s.dateKey === viewingDateKey) ?? null,
     [stories, viewingDateKey]
   );
+
+  // Background prefetch audio for the active story's sentences and key words (max 20, concurrency 2)
+  const storyPrefetchTexts = useMemo(() => {
+    if (!activeStory) return [];
+    return [
+      ...activeStory.sentences.map((s) => s.english),
+      ...activeStory.keyWords.map((k) => k.english),
+    ];
+  }, [activeStory]);
+  useTtsPrefetch(storyPrefetchTexts, Boolean(activeStory));
 
   const archiveStories = useMemo(
     () => stories.filter((s) => s.dateKey !== todayKey),
@@ -258,28 +291,74 @@ export function DailyStoryView({
   }, [todayStory, userApiKey, errorMsg, generateTodayStory, onRequestApiKey]);
 
   const handleOpenStory = (dateKey: string) => {
+    ownedSessionIdRef.current = null;
     stopSpeaking();
     setActiveSentenceId(null);
+    setLoopingSentenceId(null);
+    setLoadingSentenceId(null);
     setFullStoryPlayback(null);
     setFullStoryLoading(null);
     setViewingDateKey(dateKey);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handleTapSentence = (sentenceId: string, english: string, storyLevel: CEFRLevel) => {
+  const handleTapSentence = (
+    sentenceId: string,
+    english: string,
+    storyLevel: CEFRLevel,
+    loop = false
+  ) => {
+    // Clicking the currently active play or loop button toggles it off
+    if (
+      (!loop && activeSentenceId === sentenceId && loopingSentenceId !== sentenceId && !fullStoryPlayback) ||
+      (loop && loopingSentenceId === sentenceId)
+    ) {
+      ownedSessionIdRef.current = null;
+      stopSpeaking();
+      setActiveSentenceId(null);
+      setLoopingSentenceId(null);
+      setLoadingSentenceId(null);
+      return;
+    }
+
     setFullStoryPlayback(null);
     setFullStoryLoading(null);
     setActiveSentenceId(sentenceId);
+    setLoopingSentenceId(loop ? sentenceId : null);
+    setLoadingSentenceId(null);
+
     speakEnglish(english, {
       rate: CEFR_LEVEL_META[storyLevel].ttsRate,
-      onEnd: () => {
+      loop,
+      onSessionStart: (sessionId) => {
+        ownedSessionIdRef.current = sessionId;
+      },
+      onLoadingChange: (loading) => {
         if (mountedRef.current) {
+          setLoadingSentenceId(loading ? sentenceId : null);
+        }
+      },
+      onStart: () => {
+        if (mountedRef.current) {
+          setLoadingSentenceId(null);
+          setActiveSentenceId(sentenceId);
+          setLoopingSentenceId(loop ? sentenceId : null);
+        }
+      },
+      onEnd: () => {
+        ownedSessionIdRef.current = null;
+        if (mountedRef.current) {
+          setLoadingSentenceId(null);
           setActiveSentenceId((curr) => (curr === sentenceId ? null : curr));
+          setLoopingSentenceId((curr) => (curr === sentenceId ? null : curr));
         }
       },
       onError: () => {
+        ownedSessionIdRef.current = null;
         if (mountedRef.current) {
+          setLoadingSentenceId(null);
           setActiveSentenceId((curr) => (curr === sentenceId ? null : curr));
+          setLoopingSentenceId((curr) => (curr === sentenceId ? null : curr));
         }
       },
     });
@@ -287,18 +366,26 @@ export function DailyStoryView({
 
   const handlePlayFullStory = (story: DailyStoryRecord, mode: 'normal' | 'slow') => {
     if (fullStoryPlayback === mode || fullStoryLoading === mode) {
+      ownedSessionIdRef.current = null;
       stopSpeaking();
       setFullStoryPlayback(null);
       setFullStoryLoading(null);
       setActiveSentenceId(null);
+      setLoopingSentenceId(null);
+      setLoadingSentenceId(null);
       return;
     }
 
+    setLoopingSentenceId(null);
+    setLoadingSentenceId(null);
     const rate = mode === 'slow' ? 0.68 : CEFR_LEVEL_META[story.level].ttsRate;
     speakEnglishSequence(
       story.sentences.map((s) => s.english),
       {
         rate,
+        onSessionStart: (sessionId) => {
+          ownedSessionIdRef.current = sessionId;
+        },
         onLoadingChange: (loading) => {
           if (mountedRef.current) {
             setFullStoryLoading(loading ? mode : null);
@@ -316,6 +403,7 @@ export function DailyStoryView({
           }
         },
         onEnd: () => {
+          ownedSessionIdRef.current = null;
           if (mountedRef.current) {
             setFullStoryLoading(null);
             setFullStoryPlayback(null);
@@ -323,6 +411,7 @@ export function DailyStoryView({
           }
         },
         onError: () => {
+          ownedSessionIdRef.current = null;
           if (mountedRef.current) {
             setFullStoryLoading(null);
             setFullStoryPlayback(null);
@@ -635,46 +724,89 @@ export function DailyStoryView({
               </div>
             )}
 
-            {/* Sentences List — Tap any sentence to listen */}
+            {/* Sentences List — Tap any sentence to listen or repeat */}
             <div className="space-y-2.5">
               <p className="text-xs font-medium text-slate-500">
-                اضغط على أي جملة للاستماع إلى نطقها بصوت واضح:
+                اضغط على أي جملة للاستماع إلى نطقها أو اضغط زر التكرار لإعادة سماعها باستمرار:
               </p>
 
               <div className="divide-y divide-slate-100 rounded-xl border border-slate-200/80 bg-[#FAFBFD] overflow-hidden">
                 {activeStory.sentences.map((sentence) => {
                   const isActive = activeSentenceId === sentence.id;
+                  const isLooping = loopingSentenceId === sentence.id;
+                  const isLoading = loadingSentenceId === sentence.id;
                   return (
                     <div
                       key={sentence.id}
-                      className={`p-3.5 sm:p-4 flex items-start justify-between gap-3 transition-colors ${
+                      className={`p-3.5 sm:p-4 flex flex-wrap sm:flex-nowrap items-start justify-between gap-3 transition-colors ${
                         isActive ? 'bg-teal-50/70' : 'hover:bg-white'
                       }`}
                     >
                       <button
                         type="button"
                         onClick={() =>
-                          handleTapSentence(sentence.id, sentence.english, activeStory.level)
+                          handleTapSentence(sentence.id, sentence.english, activeStory.level, false)
                         }
                         className="flex-1 min-w-0 text-left flex items-start gap-2.5 cursor-pointer group"
                         dir="ltr"
                         aria-label={`استمع للجملة: ${sentence.english}`}
                       >
                         <span
-                          className={`mt-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition-colors ${
-                            isActive
+                          className={`mt-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+                            isActive && !isLooping
                               ? 'border-teal-600 bg-teal-600 text-white'
                               : 'border-slate-200 bg-white text-teal-700 group-hover:border-teal-300 group-hover:bg-teal-50'
                           }`}
                         >
-                          <Volume2 className="w-3.5 h-3.5" />
+                          {isLoading && !isLooping ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Volume2 className="w-3.5 h-3.5" />
+                          )}
                         </span>
                         <span className="font-en break-safe text-base sm:text-[17px] leading-relaxed text-slate-900">
                           {sentence.english}
+                          {isLoading && !isLooping && (
+                            <span className="block font-sans text-[11px] font-medium text-teal-700 mt-0.5 text-right" dir="rtl">
+                              جارٍ التحضير…
+                            </span>
+                          )}
                         </span>
                       </button>
 
-                      <div className="shrink-0 pt-0.5">
+                      <div className="flex items-center gap-2 shrink-0 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleTapSentence(sentence.id, sentence.english, activeStory.level, true)
+                          }
+                          aria-pressed={isLooping}
+                          aria-label={
+                            isLooping
+                              ? `إيقاف تكرار الجملة: ${sentence.english}`
+                              : `تكرار الجملة باستمرار: ${sentence.english}`
+                          }
+                          title={isLooping ? 'إيقاف التكرار' : 'تكرار الجملة باستمرار'}
+                          className={`inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-teal-600 focus-visible:outline-offset-2 ${
+                            isLooping
+                              ? 'border-teal-600 bg-teal-600 text-white shadow-xs'
+                              : 'border-slate-200 bg-white text-slate-600 hover:border-teal-300 hover:text-teal-700'
+                          }`}
+                        >
+                          {isLoading && isLooping ? (
+                            <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                          ) : (
+                            <Repeat className="w-3.5 h-3.5 shrink-0" />
+                          )}
+                          <span>
+                            {isLoading && isLooping
+                              ? 'جارٍ التحضير'
+                              : isLooping
+                                ? 'إيقاف التكرار'
+                                : 'تكرار'}
+                          </span>
+                        </button>
+
                         <SaveToggleButton
                           compact
                           saved={isItemSaved(sentence.english)}

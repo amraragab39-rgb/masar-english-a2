@@ -1,15 +1,20 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Eye,
   EyeOff,
   Languages,
+  Loader2,
   Volume2,
   XCircle,
 } from 'lucide-react';
 import { LearningUnit } from '../types/learning';
 import { SaveCandidate } from '../hooks/useLearningStore';
-import { speakEnglishSequence, stopSpeaking } from '../utils/speech';
+import {
+  speakEnglishSequence,
+  stopSpeaking,
+  subscribePlaybackSession,
+} from '../utils/speech';
 import { SaveToggleButton, SpeakButton } from './ActionButtons';
 
 interface ListeningSectionProps {
@@ -210,21 +215,53 @@ export function ReadingSection({
   const [showAllTranslations, setShowAllTranslations] = useState(true);
   const [visibleSentenceIds, setVisibleSentenceIds] = useState<Record<string, boolean>>({});
   const [playingAll, setPlayingAll] = useState(false);
+  const [loadingAll, setLoadingAll] = useState(false);
   const [answers, setAnswers] = useState<Record<string, number>>({});
+  const ownedSessionIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const unsubscribe = subscribePlaybackSession((sessionId) => {
+      if (ownedSessionIdRef.current !== null && ownedSessionIdRef.current !== sessionId) {
+        ownedSessionIdRef.current = null;
+        setPlayingAll(false);
+        setLoadingAll(false);
+      }
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, []);
 
   const handleListenPassage = () => {
-    if (playingAll) {
+    if (playingAll || loadingAll) {
+      ownedSessionIdRef.current = null;
       stopSpeaking();
       setPlayingAll(false);
+      setLoadingAll(false);
       return;
     }
     speakEnglishSequence(
       reading.sentences.map((s) => s.english),
       {
         rate: 0.9,
-        onStart: () => setPlayingAll(true),
-        onEnd: () => setPlayingAll(false),
-        onError: () => setPlayingAll(false),
+        onSessionStart: (sessionId) => {
+          ownedSessionIdRef.current = sessionId;
+        },
+        onLoadingChange: (loading) => setLoadingAll(loading),
+        onStart: () => {
+          setLoadingAll(false);
+          setPlayingAll(true);
+        },
+        onEnd: () => {
+          ownedSessionIdRef.current = null;
+          setLoadingAll(false);
+          setPlayingAll(false);
+        },
+        onError: () => {
+          ownedSessionIdRef.current = null;
+          setLoadingAll(false);
+          setPlayingAll(false);
+        },
       }
     );
   };
@@ -270,13 +307,23 @@ export function ReadingSection({
               type="button"
               onClick={handleListenPassage}
               className={`inline-flex min-h-11 items-center gap-2 rounded-lg border px-4 py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                playingAll
+                playingAll || loadingAll
                   ? 'border-teal-600 bg-teal-600 text-white'
                   : 'border-slate-200 bg-white text-slate-700 hover:border-teal-300 hover:text-teal-700'
               }`}
             >
-              <Volume2 className="w-4 h-4" />
-              <span>{playingAll ? 'جارٍ قراءة النص' : 'استمع للنص كاملاً'}</span>
+              {loadingAll ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Volume2 className="w-4 h-4" />
+              )}
+              <span>
+                {loadingAll
+                  ? 'جارٍ التحضير'
+                  : playingAll
+                    ? 'جارٍ قراءة النص'
+                    : 'استمع للنص كاملاً'}
+              </span>
             </button>
 
             <button

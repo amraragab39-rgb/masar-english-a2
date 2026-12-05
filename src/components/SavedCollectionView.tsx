@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Bookmark,
   CalendarClock,
@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { ReviewRating, SavedItem } from '../types/learning';
 import { ReviewOutcome } from '../hooks/useLearningStore';
+import { useTtsPrefetch } from '../hooks/useTtsPrefetch';
 import { SpeakButton } from './ActionButtons';
 import { stopSpeaking } from '../utils/speech';
 import {
@@ -183,6 +184,26 @@ export function SavedCollectionView({
 
   const safeIdx = activeDeck.length > 0 ? Math.min(cardIdx, activeDeck.length - 1) : 0;
   const currentCard = activeDeck[safeIdx];
+
+  // Stop any active playback/loop when leaving the Saved Items screen
+  useEffect(() => {
+    return () => {
+      stopSpeaking();
+    };
+  }, []);
+
+  // Background prefetch audio for the first 20 visible saved items (max 2 concurrent)
+  const savedPrefetchTexts = useMemo(() => {
+    if (mode === 'review') {
+      return activeReviewQueue.slice(reviewIndex, reviewIndex + 20).map((i) => i.english);
+    }
+    if (mode === 'flashcards') {
+      return activeDeck.slice(safeIdx, safeIdx + 20).map((i) => i.english);
+    }
+    return filteredItems.slice(0, 20).map((i) => i.english);
+  }, [mode, activeReviewQueue, reviewIndex, activeDeck, safeIdx, filteredItems]);
+
+  useTtsPrefetch(savedPrefetchTexts, savedPrefetchTexts.length > 0);
 
   const handleShuffle = () => {
     const ids = filteredItems.map((i) => i.id);
