@@ -37,9 +37,9 @@ const TEMPORARY_FALLBACK_NOTICE_AR =
 const NO_KEY_FALLBACK_NOTICE_AR =
   'بنستخدم صوت الجهاز حالياً — أضف مفتاح Gemini المجاني من الإعدادات لتفعيل الصوت شبه البشري';
 
-const MAX_MEMORY_TTS_CLIPS = 45;
-const DEFAULT_PREFETCH_MAX_ITEMS = 20;
-const DEFAULT_PREFETCH_CONCURRENCY = 2;
+const MAX_MEMORY_TTS_CLIPS = 90;
+const DEFAULT_PREFETCH_MAX_ITEMS = 60;
+const DEFAULT_PREFETCH_CONCURRENCY = 3;
 
 let activePlaybackSessionId = 0;
 let activeAudioElement: HTMLAudioElement | null = null;

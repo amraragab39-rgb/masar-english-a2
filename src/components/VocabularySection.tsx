@@ -145,16 +145,16 @@ export function VocabularySection({
                 }
               }}
               aria-label="اقلب البطاقة التعليمية"
-              className={`card-inner min-h-[320px] cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-teal-600 focus-visible:outline-offset-4 rounded-2xl ${
+              className={`card-inner min-h-[300px] sm:min-h-[320px] cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-teal-600 focus-visible:outline-offset-4 rounded-2xl ${
                 flipped ? 'is-flipped' : ''
               }`}
             >
               {/* Front: English */}
-              <div className="card-face absolute inset-0 flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-6 sm:p-8">
-                <div className="flex items-center justify-between gap-3">
-                  <span className="text-xs font-medium text-slate-500">
+              <div className="card-face flex flex-col justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-4 sm:p-8 max-h-[75dvh] overflow-y-auto">
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <span className="text-xs font-medium text-slate-500 min-w-0 break-safe">
                     {current.partOfSpeechAr}
-                    <span className="mx-2 text-slate-300">·</span>
+                    <span className="mx-1.5 text-slate-300">·</span>
                     الوجه الإنجليزي
                   </span>
                   <SaveToggleButton
@@ -174,20 +174,30 @@ export function VocabularySection({
                   />
                 </div>
 
-                <div className="my-6 text-center space-y-3">
-                  <p className="font-en text-3xl sm:text-4xl font-bold tracking-tight text-slate-900">
+                <div className="my-auto py-3 sm:py-5 text-center space-y-3 min-w-0">
+                  <p
+                    className={`font-en font-bold tracking-tight text-slate-900 break-safe ${
+                      current.english.length > 36
+                        ? 'text-xl sm:text-2xl leading-snug'
+                        : current.english.length > 18
+                          ? 'text-2xl sm:text-3xl leading-snug'
+                          : 'text-3xl sm:text-4xl'
+                    }`}
+                  >
                     {current.english}
                   </p>
-                  <p className="text-sm text-slate-500">النطق التقريبي: {current.pronunciationAr}</p>
-                  <div className="pt-2 flex justify-center">
+                  <p className="text-xs sm:text-sm text-slate-500 break-safe">
+                    النطق التقريبي: {current.pronunciationAr}
+                  </p>
+                  <div className="pt-1 flex flex-wrap justify-center">
                     <SpeakButton text={current.english} showSlow />
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between border-t border-slate-100 pt-4 text-xs text-slate-500">
-                  <span>اضغط في أي مكان على البطاقة لعرض المعنى والمثال</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500">
+                  <span className="break-safe">اضغط في أي مكان على البطاقة لعرض المعنى والمثال</span>
                   {knownIds.includes(current.id) && (
-                    <span className="inline-flex items-center gap-1 font-medium text-teal-700">
+                    <span className="inline-flex items-center gap-1 font-medium text-teal-700 shrink-0">
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       تمت المراجعة
                     </span>
@@ -196,9 +206,9 @@ export function VocabularySection({
               </div>
 
               {/* Back: Arabic & Example */}
-              <div className="card-face card-face-back absolute inset-0 flex flex-col justify-between rounded-2xl border border-teal-200 bg-white p-6 sm:p-8">
-                <div className="flex items-center justify-between gap-3">
-                  <span className="text-xs font-medium text-teal-700">المعنى والمثال</span>
+              <div className="card-face card-face-back flex flex-col justify-between gap-4 rounded-2xl border border-teal-200 bg-white p-4 sm:p-8 max-h-[75dvh] overflow-y-auto">
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <span className="text-xs font-medium text-teal-700 shrink-0">المعنى والمثال</span>
                   <SaveToggleButton
                     compact
                     saved={isItemSaved(current.english)}
@@ -216,20 +226,30 @@ export function VocabularySection({
                   />
                 </div>
 
-                <div className="my-4 space-y-5">
-                  <div className="text-center space-y-1">
-                    <p className="text-2xl sm:text-3xl font-bold text-slate-900">{current.arabic}</p>
-                    <p className="font-en text-base font-medium text-slate-500">{current.english}</p>
+                <div className="my-auto py-2 space-y-4 min-w-0">
+                  <div className="text-center space-y-1 min-w-0">
+                    <p
+                      className={`font-bold text-slate-900 break-safe leading-snug ${
+                        current.arabic.length > 40
+                          ? 'text-lg sm:text-2xl'
+                          : 'text-xl sm:text-3xl'
+                      }`}
+                    >
+                      {current.arabic}
+                    </p>
+                    <p className="font-en text-sm sm:text-base font-medium text-slate-500 break-safe">
+                      {current.english}
+                    </p>
                   </div>
 
-                  <div className="rounded-xl bg-slate-50 p-4 space-y-2.5">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="space-y-1 text-right flex-1">
-                        <p className="font-en text-base font-medium text-slate-900 text-left">
-                          {current.exampleEn}
-                        </p>
-                        <p className="text-sm text-slate-600">{current.exampleAr}</p>
-                      </div>
+                  <div className="rounded-xl bg-slate-50 p-3.5 sm:p-4 space-y-2.5 min-w-0">
+                    <div className="space-y-1 text-right min-w-0">
+                      <p className="font-en text-sm sm:text-base font-medium text-slate-900 text-left leading-relaxed break-safe">
+                        {current.exampleEn}
+                      </p>
+                      <p className="text-xs sm:text-sm text-slate-600 leading-relaxed break-safe">
+                        {current.exampleAr}
+                      </p>
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                       <SpeakButton text={current.exampleEn} size="sm" labelAr="استمع للمثال" />
@@ -251,7 +271,7 @@ export function VocabularySection({
                   </div>
                 </div>
 
-                <div className="text-center text-xs text-slate-500">
+                <div className="border-t border-slate-100 pt-3 text-center text-xs text-slate-500">
                   اضغط مرة أخرى للعودة إلى الوجه الإنجليزي
                 </div>
               </div>

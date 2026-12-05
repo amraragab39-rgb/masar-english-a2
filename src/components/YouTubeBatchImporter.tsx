@@ -32,6 +32,7 @@ import {
 import {
   callUserGeminiTranslateSentences,
   callUserGeminiYoutubeChunk,
+  callUserGeminiYoutubeDirectUrl,
 } from '../utils/userGemini';
 
 export interface BatchVideoItem {
@@ -617,13 +618,145 @@ export function YouTubeBatchImporter({
       retryNotice: null,
     }));
 
+    const runDirectGeminiFallback = async (
+      fallbackTitle: string,
+      fallbackSourceUrl: string,
+      fallbackDuration: number | null,
+      fallbackRecordId: string
+    ): Promise<
+      | { ok: true; record: SavedTranscriptRecord; succeededChunks: number }
+      | { ok: false; reason: string; cancelled?: boolean; resolvedTitle?: string }
+    > => {
+      if (!(await waitWhilePaused())) {
+        return {
+          ok: false,
+          reason: 'تم إلغاء الاستيراد.',
+          cancelled: true,
+          resolvedTitle: fallbackTitle,
+        };
+      }
+
+      setQueueState((prev) => ({
+        ...prev,
+        currentVideoTitle: fallbackTitle,
+        currentStepLabel: 'تعذّر جلب الترجمة — جارٍ التفريغ مباشرة بـ Gemini…',
+        retryNotice: null,
+      }));
+
+      try {
+        const directRes = await callUserGeminiYoutubeDirectUrl({
+          apiKey,
+          videoId: item.id,
+          durationSeconds: fallbackDuration,
+          isCancelled: () => isCancelledRef.current || !isMountedRef.current,
+          onProgress: ({ currentSegment, totalSegments, startSec, endSec }) => {
+            if (!isMountedRef.current) return;
+            const rangePart =
+              endSec !== null ? ` (${formatDuration(startSec)} – ${formatDuration(endSec)})` : '';
+            const segPart = totalSegments
+              ? `الجزء ${currentSegment} من ${totalSegments}`
+              : `الجزء ${currentSegment}`;
+            setQueueState((prev) => ({
+              ...prev,
+              currentStepLabel: `مباشرة بـ Gemini · ${segPart}${rangePart}…`,
+            }));
+          },
+          onRetryStatus: (msg) => {
+            if (isMountedRef.current) {
+              setQueueState((prev) => ({ ...prev, retryNotice: msg }));
+            }
+          },
+        });
+
+        if (directRes.model) onGeminiModelUsed?.(directRes.model);
+
+        if (directRes.cancelledEarly || isCancelledRef.current) {
+          return {
+            ok: false,
+            reason: 'تم إلغاء الاستيراد.',
+            cancelled: true,
+            resolvedTitle: fallbackTitle,
+          };
+        }
+
+        const built = appendDeduplicatedSentences([], directRes.sentences, `yt-qg-${item.id}`);
+        if (built.length === 0) {
+          return {
+            ok: false,
+            reason: 'تعذّر استخراج جمل إنجليزية من هذا الفيديو حتى عبر Gemini.',
+            resolvedTitle: fallbackTitle,
+          };
+        }
+
+        const coveredPct = directRes.isComplete
+          ? 100
+          : fallbackDuration && directRes.coveredSeconds
+            ? Math.max(1, Math.min(99, Math.round((directRes.coveredSeconds / fallbackDuration) * 100)))
+            : Math.max(
+                1,
+                Math.min(
+                  99,
+                  Math.round(
+                    (directRes.processedSegments / Math.max(1, directRes.totalSegments)) * 100
+                  )
+                )
+              );
+
+        const coverage: TranscriptCoverageInfo = {
+          isComplete: directRes.isComplete,
+          coveredPercent: coveredPct,
+          coveredSeconds: directRes.coveredSeconds,
+          totalSeconds: fallbackDuration ?? undefined,
+          processedChunks: directRes.processedSegments,
+          totalChunks: directRes.totalSegments,
+        };
+
+        return {
+          ok: true,
+          succeededChunks: directRes.processedSegments,
+          record: {
+            id: fallbackRecordId,
+            title: fallbackTitle,
+            sourceType: 'youtube',
+            engine: 'youtube-gemini',
+            sourceUrl: fallbackSourceUrl,
+            sourceTag,
+            coverage,
+            sentences: built,
+            createdAt: Date.now(),
+          },
+        };
+      } catch (err: unknown) {
+        const reason =
+          err instanceof Error
+            ? err.message
+            : 'تعذّر تفريغ الفيديو بالترجمة النصية أو مباشرة بـ Gemini.';
+        return {
+          ok: false,
+          reason,
+          cancelled: isCancelledRef.current,
+          resolvedTitle: fallbackTitle,
+        };
+      } finally {
+        if (isMountedRef.current) {
+          setQueueState((prev) => ({ ...prev, retryNotice: null }));
+        }
+      }
+    };
+
     const prepRes = await fetchPrepareWithRateLimitWait(item.id);
     if ('error' in prepRes) {
-      return {
-        ok: false,
-        reason: prepRes.error,
-        cancelled: isCancelledRef.current,
-      };
+      if (isCancelledRef.current) {
+        return {
+          ok: false,
+          reason: prepRes.error,
+          cancelled: true,
+        };
+      }
+      const fallbackTitle = item.title || `فيديو يوتيوب (${item.id})`;
+      const fallbackSourceUrl = `https://www.youtube.com/watch?v=${item.id}`;
+      const fallbackRecordId = `yt-rec-${Date.now()}-${item.id}`;
+      return runDirectGeminiFallback(fallbackTitle, fallbackSourceUrl, null, fallbackRecordId);
     }
 
     const prep = prepRes.data;
@@ -640,15 +773,16 @@ export function YouTubeBatchImporter({
     const durationSeconds = prep.durationSeconds ?? null;
     const recordId = `yt-rec-${Date.now()}-${item.id}`;
 
+    // Server indicates video needs direct Gemini transcription -> run 10-minute segmented direct URL path
+    if (prep.mode === 'video-chunks' || prep.mode === 'video-chunks-adaptive') {
+      return runDirectGeminiFallback(title, sourceUrl, durationSeconds, recordId);
+    }
+
     // Mode: direct-sentences (translate in batches with user's key)
     if (prep.mode === 'direct-sentences') {
       const rawSentences = prep.sentences ?? [];
       if (rawSentences.length === 0) {
-        return {
-          ok: false,
-          reason: 'هذا الفيديو لا يحتوي على جمل نصية قابلة للاستخراج.',
-          resolvedTitle: title,
-        };
+        return runDirectGeminiFallback(title, sourceUrl, durationSeconds, recordId);
       }
 
       const englishList = rawSentences.map((s) => s.english.trim()).filter(Boolean);
@@ -717,12 +851,11 @@ export function YouTubeBatchImporter({
       };
     }
 
-    // Chunked pipelines: captions / video-chunks / video-chunks-adaptive
+    // Chunked captions pipeline
     let accumulated: TranscriptSentence[] = [];
     let succeededChunks = 0;
     let failedChunks = 0;
     let coveredSeconds = 0;
-    let reachedEndNaturally = false;
     const totalSourceChunks = prep.totalSourceChunks ?? prep.totalChunks ?? 1;
 
     if (prep.mode === 'captions' && Array.isArray(prep.chunks)) {
@@ -780,107 +913,10 @@ export function YouTubeBatchImporter({
           Math.round((succeededChunks / totalSourceChunks) * durationSeconds)
         );
       }
-    } else if (prep.mode === 'video-chunks' && Array.isArray(prep.chunks)) {
-      const chunks = prep.chunks;
-      for (let i = 0; i < chunks.length; i += 1) {
-        if (!(await waitWhilePaused())) {
-          return { ok: false, reason: 'تم إلغاء الاستيراد.', cancelled: true, resolvedTitle: title };
-        }
-        const startSec = chunks[i].startSec ?? 0;
-        const endSec = chunks[i].endSec ?? startSec + 210;
-        setQueueState((prev) => ({
-          ...prev,
-          currentStepLabel: `تفريغ الجزء ${i + 1} من ${chunks.length} (${formatDuration(startSec)} – ${formatDuration(endSec)})…`,
-          retryNotice: null,
-        }));
+    }
 
-        try {
-          const res = await callUserGeminiYoutubeChunk(
-            apiKey,
-            {
-              mode: 'video-chunks',
-              videoId: item.id,
-              startSec,
-              endSec,
-              chunkIndex: i,
-              totalChunks: chunks.length,
-            },
-            (msg) => {
-              if (isMountedRef.current) {
-                setQueueState((prev) => ({ ...prev, retryNotice: msg }));
-              }
-            }
-          );
-          if (res.model) onGeminiModelUsed?.(res.model);
-          if (res.sentences.length > 0) {
-            accumulated = appendDeduplicatedSentences(accumulated, res.sentences, `yt-qv${i}`);
-          }
-          succeededChunks += 1;
-          coveredSeconds = Math.max(coveredSeconds, endSec);
-        } catch {
-          failedChunks += 1;
-        } finally {
-          if (isMountedRef.current) {
-            setQueueState((prev) => ({ ...prev, retryNotice: null }));
-          }
-        }
-      }
-    } else if (prep.mode === 'video-chunks-adaptive') {
-      const stepSec = prep.chunkSeconds ?? 210;
-      const maxChunks = prep.maxChunks ?? 12;
-      let consecutiveEmpty = 0;
-
-      for (let i = 0; i < maxChunks; i += 1) {
-        if (!(await waitWhilePaused())) {
-          return { ok: false, reason: 'تم إلغاء الاستيراد.', cancelled: true, resolvedTitle: title };
-        }
-        const startSec = i * stepSec;
-        const endSec = startSec + stepSec;
-        setQueueState((prev) => ({
-          ...prev,
-          currentStepLabel: `تفريغ الجزء ${i + 1} (${formatDuration(startSec)} – ${formatDuration(endSec)})…`,
-          retryNotice: null,
-        }));
-
-        try {
-          const res = await callUserGeminiYoutubeChunk(
-            apiKey,
-            {
-              mode: 'video-chunks',
-              videoId: item.id,
-              startSec,
-              endSec,
-              chunkIndex: i,
-              totalChunks: null,
-            },
-            (msg) => {
-              if (isMountedRef.current) {
-                setQueueState((prev) => ({ ...prev, retryNotice: msg }));
-              }
-            }
-          );
-          if (res.model) onGeminiModelUsed?.(res.model);
-          succeededChunks += 1;
-          coveredSeconds = endSec;
-          if (res.sentences.length > 0) {
-            consecutiveEmpty = 0;
-            accumulated = appendDeduplicatedSentences(accumulated, res.sentences, `yt-qa${i}`);
-          } else {
-            consecutiveEmpty += 1;
-          }
-          if (res.reachedVideoEnd || consecutiveEmpty >= 1) {
-            reachedEndNaturally = true;
-            break;
-          }
-        } catch {
-          failedChunks += 1;
-          break;
-        } finally {
-          if (isMountedRef.current) {
-            setQueueState((prev) => ({ ...prev, retryNotice: null }));
-          }
-        }
-      }
+    if (accumulated.length === 0 && !isCancelledRef.current) {
+      return runDirectGeminiFallback(title, sourceUrl, durationSeconds, recordId);
     }
 
     if (accumulated.length === 0) {
@@ -891,30 +927,23 @@ export function YouTubeBatchImporter({
       };
     }
 
-    let isComplete = false;
+    const isComplete =
+      !prep.isTruncatedByLimit && failedChunks === 0 && succeededChunks >= totalSourceChunks;
+
     let coveredPercent = 100;
-
-    if (prep.mode === 'video-chunks-adaptive') {
-      isComplete = reachedEndNaturally && failedChunks === 0;
-      coveredPercent = isComplete ? 100 : Math.min(90, Math.max(10, succeededChunks * 15));
+    if (isComplete) {
+      coveredPercent = 100;
+      if (durationSeconds) coveredSeconds = durationSeconds;
+    } else if (durationSeconds && coveredSeconds > 0) {
+      coveredPercent = Math.max(
+        1,
+        Math.min(99, Math.round((coveredSeconds / durationSeconds) * 100))
+      );
     } else {
-      isComplete =
-        !prep.isTruncatedByLimit && failedChunks === 0 && succeededChunks >= totalSourceChunks;
-
-      if (isComplete) {
-        coveredPercent = 100;
-        if (durationSeconds) coveredSeconds = durationSeconds;
-      } else if (durationSeconds && coveredSeconds > 0) {
-        coveredPercent = Math.max(
-          1,
-          Math.min(99, Math.round((coveredSeconds / durationSeconds) * 100))
-        );
-      } else {
-        coveredPercent = Math.max(
-          1,
-          Math.min(99, Math.round((succeededChunks / Math.max(1, totalSourceChunks)) * 100))
-        );
-      }
+      coveredPercent = Math.max(
+        1,
+        Math.min(99, Math.round((succeededChunks / Math.max(1, totalSourceChunks)) * 100))
+      );
     }
 
     const coverage: TranscriptCoverageInfo = {
@@ -923,10 +952,7 @@ export function YouTubeBatchImporter({
       coveredSeconds: coveredSeconds > 0 ? coveredSeconds : undefined,
       totalSeconds: durationSeconds ?? undefined,
       processedChunks: succeededChunks,
-      totalChunks:
-        prep.mode === 'video-chunks-adaptive'
-          ? Math.max(succeededChunks, 1)
-          : totalSourceChunks,
+      totalChunks: totalSourceChunks,
     };
 
     return {

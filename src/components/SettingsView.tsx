@@ -15,6 +15,7 @@ import {
   Loader2,
   LogIn,
   LogOut,
+  MessageSquarePlus,
   RefreshCw,
   ShieldCheck,
   Smartphone,
@@ -43,6 +44,7 @@ import { getLastVerifiedTtsModel, speakEnglish, stopSpeaking } from '../utils/sp
 import { maskApiKey } from '../utils/userGemini';
 import { SyncStatus } from '../utils/cloudSync';
 import { getUserDisplayLabel, getUserInitials } from '../utils/firebase';
+import { FEEDBACK_FORM_URL } from '../utils/feedback';
 import { PWAInstallButton } from './PWAInstallControls';
 
 interface SettingsViewProps {
@@ -120,11 +122,15 @@ export function SettingsView({
     setDraftKey(userApiKey ?? '');
   }, [userApiKey]);
 
+  const [verifiedTtsModel, setVerifiedTtsModel] = useState<string | null>(() =>
+    getLastVerifiedTtsModel()
+  );
+
   const isUsingPersonalKey = Boolean(userApiKey);
   const currentMeta = CEFR_LEVEL_META[learnerLevel];
   const currentGoalMeta = STUDY_GOAL_META[studyGoal];
   const currentVoiceMeta = GEMINI_TTS_VOICE_META[geminiTtsVoice];
-  const lastVerifiedTtsModel = getLastVerifiedTtsModel();
+  const lastVerifiedTtsModel = verifiedTtsModel ?? getLastVerifiedTtsModel();
 
   const handlePreviewVoice = (voiceId: GeminiTtsVoice) => {
     if (previewVoice === voiceId || previewLoadingVoice === voiceId) {
@@ -148,10 +154,12 @@ export function SettingsView({
       onStart: () => {
         setPreviewLoadingVoice(null);
         setPreviewVoice(voiceId);
+        setVerifiedTtsModel(getLastVerifiedTtsModel());
       },
       onEnd: () => {
         setPreviewLoadingVoice(null);
         setPreviewVoice(null);
+        setVerifiedTtsModel(getLastVerifiedTtsModel());
       },
       onError: () => {
         setPreviewLoadingVoice(null);
@@ -875,6 +883,32 @@ export function SettingsView({
         </div>
         <div>
           <PWAInstallButton variant="card" />
+        </div>
+      </section>
+
+      {/* Section 4: Feedback & Bug Report */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 space-y-4">
+        <div className="flex items-start gap-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-teal-50 text-teal-700 border border-teal-100">
+            <MessageSquarePlus className="w-5 h-5" />
+          </div>
+          <div className="space-y-1">
+            <h2 className="text-base font-bold text-slate-900">ملاحظاتك تهمّنا</h2>
+            <p className="text-xs sm:text-sm leading-relaxed text-slate-600">
+              هل واجهت مشكلة أو لديك اقتراح لتحسين «مسار»؟ أرسل لنا ملاحظتك في أقل من دقيقة.
+            </p>
+          </div>
+        </div>
+        <div>
+          <a
+            href={FEEDBACK_FORM_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl border border-teal-200 bg-teal-50/70 px-5 py-2.5 text-sm font-semibold text-teal-800 hover:bg-teal-100/70 hover:border-teal-300 transition-colors"
+          >
+            <span>💬 إرسال ملاحظة أو الإبلاغ عن مشكلة</span>
+            <ExternalLink className="w-4 h-4 shrink-0" />
+          </a>
         </div>
       </section>
     </div>

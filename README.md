@@ -13,15 +13,15 @@ A free, open-source English-learning web app (PWA) built for Arabic speakers, co
 - Audio & YouTube transcription: turn a recording or a YouTube lesson into sentence-by-sentence study material
 - Spaced-repetition review for everything you save to «محفوظاتي»
 - Near-human Gemini TTS voices with on-device audio caching, plus automatic retry and model fallback when the AI service is busy
-- Bring your own Gemini API key (stored only in your browser) or use the built-in key
+- Bring your own free Gemini API key — each user adds their own key (stored only in their browser) to unlock AI features and Gemini voice
 
 ## Tech stack
-React + TypeScript + Vite, an Express server (server.ts) calling the Google Gemini API, localStorage/IndexedDB for on-device data, installable as a PWA.
+React + TypeScript + Vite, an Express server (server.ts) for the YouTube caption/playlist relay, client-side Google Gemini API (BYOK), Firebase Auth/Firestore cloud sync, localStorage/IndexedDB for on-device data, installable as a PWA.
 
 ## Run locally
 1. `npm install`
-2. Copy `.env.example` to `.env` and set your own `GEMINI_API_KEY`
-3. `npm run dev`
+2. `npm run dev`
+3. Open the app and add your own free Google AI Studio Gemini API key in Settings (stored only in your browser) to enable AI features.
 
 ## License
 MIT — see [LICENSE](LICENSE).

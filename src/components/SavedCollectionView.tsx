@@ -192,15 +192,15 @@ export function SavedCollectionView({
     };
   }, []);
 
-  // Background prefetch audio for the first 20 visible saved items (max 2 concurrent)
+  // Background prefetch audio for up to 60 visible saved items (max 3 concurrent)
   const savedPrefetchTexts = useMemo(() => {
     if (mode === 'review') {
-      return activeReviewQueue.slice(reviewIndex, reviewIndex + 20).map((i) => i.english);
+      return activeReviewQueue.slice(reviewIndex, reviewIndex + 60).map((i) => i.english);
     }
     if (mode === 'flashcards') {
-      return activeDeck.slice(safeIdx, safeIdx + 20).map((i) => i.english);
+      return activeDeck.slice(safeIdx, safeIdx + 60).map((i) => i.english);
     }
-    return filteredItems.slice(0, 20).map((i) => i.english);
+    return filteredItems.slice(0, 60).map((i) => i.english);
   }, [mode, activeReviewQueue, reviewIndex, activeDeck, safeIdx, filteredItems]);
 
   useTtsPrefetch(savedPrefetchTexts, savedPrefetchTexts.length > 0);
@@ -570,16 +570,16 @@ export function SavedCollectionView({
                   }
                 }}
                 aria-label="اقلب بطاقة المراجعة"
-                className={`card-inner min-h-[320px] cursor-pointer select-none rounded-2xl focus-visible:outline-2 focus-visible:outline-teal-600 focus-visible:outline-offset-4 ${
+                className={`card-inner min-h-[300px] sm:min-h-[320px] cursor-pointer select-none rounded-2xl focus-visible:outline-2 focus-visible:outline-teal-600 focus-visible:outline-offset-4 ${
                   reviewFlipped ? 'is-flipped' : ''
                 }`}
               >
                 {/* Front: English */}
-                <div className="card-face absolute inset-0 flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-6 sm:p-8">
-                  <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
-                    <span>
+                <div className="card-face flex flex-col justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-4 sm:p-8 max-h-[75dvh] overflow-y-auto">
+                  <div className="flex items-start justify-between gap-2 text-xs text-slate-500 min-w-0">
+                    <span className="min-w-0 break-safe">
                       {currentReviewItem.kind === 'word' ? 'كلمة' : 'جملة'}
-                      <span className="mx-2 text-slate-300">·</span>
+                      <span className="mx-1.5 text-slate-300">·</span>
                       {currentReviewItem.sourceLabelAr}
                     </span>
                     <button
@@ -589,68 +589,90 @@ export function SavedCollectionView({
                         handleRemoveWithCleanup(currentReviewItem.id);
                       }}
                       aria-label="حذف من المحفوظات"
-                      className="inline-flex items-center gap-1 text-slate-400 hover:text-red-600 transition-colors cursor-pointer"
+                      className="inline-flex items-center gap-1 text-slate-400 hover:text-red-600 transition-colors cursor-pointer shrink-0"
                     >
                       <Trash2 className="w-4 h-4" />
                       <span>حذف</span>
                     </button>
                   </div>
 
-                  <div className="my-6 text-center space-y-4">
+                  <div className="my-auto py-3 sm:py-5 text-center space-y-4 min-w-0">
                     <p
-                      className={`font-en font-bold tracking-tight text-slate-900 ${
-                        currentReviewItem.kind === 'word'
-                          ? 'text-3xl sm:text-4xl'
-                          : 'text-xl sm:text-2xl leading-relaxed'
+                      className={`font-en font-bold tracking-tight text-slate-900 break-safe ${
+                        currentReviewItem.english.length > 100
+                          ? 'text-base sm:text-xl leading-relaxed'
+                          : currentReviewItem.english.length > 48
+                            ? 'text-lg sm:text-2xl leading-relaxed'
+                            : currentReviewItem.kind === 'word'
+                              ? 'text-2xl sm:text-4xl leading-snug'
+                              : 'text-xl sm:text-2xl leading-relaxed'
                       }`}
                     >
                       {currentReviewItem.english}
                     </p>
-                    <div className="flex justify-center">
+                    <div className="flex flex-wrap justify-center">
                       <SpeakButton text={currentReviewItem.english} showSlow />
                     </div>
                   </div>
 
-                  <p className="border-t border-slate-100 pt-4 text-center text-xs text-slate-500">
+                  <p className="border-t border-slate-100 pt-3 text-center text-xs text-slate-500">
                     اختبر نفسك أولاً ثم اضغط على البطاقة لإظهار الترجمة العربية
                   </p>
                 </div>
 
                 {/* Back: Arabic Translation */}
-                <div className="card-face card-face-back absolute inset-0 flex flex-col justify-between rounded-2xl border border-teal-200 bg-white p-6 sm:p-8">
-                  <div className="flex items-center justify-between gap-2 text-xs text-teal-700">
-                    <span>الترجمة والمعنى</span>
-                    <span className="text-slate-500">{currentReviewItem.sourceLabelAr}</span>
+                <div className="card-face card-face-back flex flex-col justify-between gap-4 rounded-2xl border border-teal-200 bg-white p-4 sm:p-8 max-h-[75dvh] overflow-y-auto">
+                  <div className="flex items-start justify-between gap-2 text-xs text-teal-700 min-w-0">
+                    <span className="shrink-0 font-semibold">الترجمة والمعنى</span>
+                    <span className="text-slate-500 text-left break-safe min-w-0">
+                      {currentReviewItem.sourceLabelAr}
+                    </span>
                   </div>
 
-                  <div className="my-4 space-y-4 text-center">
-                    <p className="text-2xl sm:text-3xl font-bold text-slate-900">
+                  <div className="my-auto py-2 space-y-3.5 text-center min-w-0">
+                    <p
+                      className={`font-bold text-slate-900 break-safe leading-relaxed ${
+                        currentReviewItem.arabic.length > 100
+                          ? 'text-base sm:text-xl'
+                          : currentReviewItem.arabic.length > 45
+                            ? 'text-lg sm:text-2xl'
+                            : 'text-xl sm:text-3xl'
+                      }`}
+                    >
                       {currentReviewItem.arabic}
                     </p>
-                    <p className="font-en text-sm font-medium text-slate-500">
+                    <p
+                      className={`font-en font-medium text-slate-500 break-safe leading-relaxed ${
+                        currentReviewItem.english.length > 80 ? 'text-xs sm:text-sm' : 'text-sm'
+                      }`}
+                    >
                       {currentReviewItem.english}
                     </p>
-                    <div className="flex justify-center">
+                    <div className="flex flex-wrap justify-center">
                       <SpeakButton text={currentReviewItem.english} size="sm" showSlow />
                     </div>
 
                     {currentReviewItem.exampleEn && (
-                      <div className="rounded-xl bg-slate-50 p-3.5 text-right space-y-1.5">
-                        <p className="font-en text-sm font-medium text-slate-800 text-left">
+                      <div className="rounded-xl bg-slate-50 p-3 sm:p-3.5 text-right space-y-1.5 min-w-0">
+                        <p className="font-en text-xs sm:text-sm font-medium text-slate-800 text-left leading-relaxed break-safe">
                           {currentReviewItem.exampleEn}
                         </p>
                         {currentReviewItem.exampleAr && (
-                          <p className="text-xs text-slate-600">{currentReviewItem.exampleAr}</p>
+                          <p className="text-xs text-slate-600 leading-relaxed break-safe">
+                            {currentReviewItem.exampleAr}
+                          </p>
                         )}
                       </div>
                     )}
 
                     {currentReviewItem.noteAr && (
-                      <p className="text-xs text-slate-600">ملاحظة: {currentReviewItem.noteAr}</p>
+                      <p className="text-xs text-slate-600 leading-relaxed break-safe">
+                        ملاحظة: {currentReviewItem.noteAr}
+                      </p>
                     )}
                   </div>
 
-                  <p className="border-t border-slate-100 pt-4 text-center text-xs text-slate-500">
+                  <p className="border-t border-slate-100 pt-3 text-center text-xs text-slate-500">
                     قيّم تذكّرك أدناه لتحديث موعد المراجعة القادمة
                   </p>
                 </div>
@@ -829,16 +851,16 @@ export function SavedCollectionView({
                     }
                   }}
                   aria-label="اقلب البطاقة المحفوظة"
-                  className={`card-inner min-h-[320px] cursor-pointer select-none rounded-2xl focus-visible:outline-2 focus-visible:outline-teal-600 focus-visible:outline-offset-4 ${
+                  className={`card-inner min-h-[300px] sm:min-h-[320px] cursor-pointer select-none rounded-2xl focus-visible:outline-2 focus-visible:outline-teal-600 focus-visible:outline-offset-4 ${
                     flipped ? 'is-flipped' : ''
                   }`}
                 >
                   {/* Front */}
-                  <div className="card-face absolute inset-0 flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-6 sm:p-8">
-                    <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
-                      <span>
+                  <div className="card-face flex flex-col justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-4 sm:p-8 max-h-[75dvh] overflow-y-auto">
+                    <div className="flex items-start justify-between gap-2 text-xs text-slate-500 min-w-0">
+                      <span className="min-w-0 break-safe">
                         {currentCard.kind === 'word' ? 'كلمة' : 'جملة'}
-                        <span className="mx-2 text-slate-300">·</span>
+                        <span className="mx-1.5 text-slate-300">·</span>
                         {currentCard.sourceLabelAr}
                       </span>
                       <button
@@ -848,57 +870,80 @@ export function SavedCollectionView({
                           handleRemoveWithCleanup(currentCard.id);
                         }}
                         aria-label="حذف من المحفوظات"
-                        className="inline-flex items-center gap-1 text-slate-400 hover:text-red-600 transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1 text-slate-400 hover:text-red-600 transition-colors cursor-pointer shrink-0"
                       >
                         <Trash2 className="w-4 h-4" />
                         <span>حذف</span>
                       </button>
                     </div>
 
-                    <div className="my-6 text-center space-y-4">
+                    <div className="my-auto py-3 sm:py-5 text-center space-y-4 min-w-0">
                       <p
-                        className={`font-en font-bold tracking-tight text-slate-900 ${
-                          currentCard.kind === 'word'
-                            ? 'text-3xl sm:text-4xl'
-                            : 'text-xl sm:text-2xl leading-relaxed'
+                        className={`font-en font-bold tracking-tight text-slate-900 break-safe ${
+                          currentCard.english.length > 100
+                            ? 'text-base sm:text-xl leading-relaxed'
+                            : currentCard.english.length > 48
+                              ? 'text-lg sm:text-2xl leading-relaxed'
+                              : currentCard.kind === 'word'
+                                ? 'text-2xl sm:text-4xl leading-snug'
+                                : 'text-xl sm:text-2xl leading-relaxed'
                         }`}
                       >
                         {currentCard.english}
                       </p>
-                      <div className="flex justify-center">
+                      <div className="flex flex-wrap justify-center">
                         <SpeakButton text={currentCard.english} showSlow />
                       </div>
                     </div>
 
-                    <p className="border-t border-slate-100 pt-4 text-center text-xs text-slate-500">
+                    <p className="border-t border-slate-100 pt-3 text-center text-xs text-slate-500">
                       اضغط على البطاقة لإظهار الترجمة العربية
                     </p>
                   </div>
 
                   {/* Back */}
-                  <div className="card-face card-face-back absolute inset-0 flex flex-col justify-between rounded-2xl border border-teal-200 bg-white p-6 sm:p-8">
-                    <div className="flex items-center justify-between gap-2 text-xs text-teal-700">
-                      <span>الترجمة والمعنى</span>
-                      <span className="text-slate-500">{currentCard.sourceLabelAr}</span>
+                  <div className="card-face card-face-back flex flex-col justify-between gap-4 rounded-2xl border border-teal-200 bg-white p-4 sm:p-8 max-h-[75dvh] overflow-y-auto">
+                    <div className="flex items-start justify-between gap-2 text-xs text-teal-700 min-w-0">
+                      <span className="shrink-0 font-semibold">الترجمة والمعنى</span>
+                      <span className="text-slate-500 text-left break-safe min-w-0">
+                        {currentCard.sourceLabelAr}
+                      </span>
                     </div>
 
-                    <div className="my-4 space-y-4 text-center">
-                      <p className="text-2xl sm:text-3xl font-bold text-slate-900">
+                    <div className="my-auto py-2 space-y-3.5 text-center min-w-0">
+                      <p
+                        className={`font-bold text-slate-900 break-safe leading-relaxed ${
+                          currentCard.arabic.length > 100
+                            ? 'text-base sm:text-xl'
+                            : currentCard.arabic.length > 45
+                              ? 'text-lg sm:text-2xl'
+                              : 'text-xl sm:text-3xl'
+                        }`}
+                      >
                         {currentCard.arabic}
                       </p>
-                      <p className="font-en text-sm font-medium text-slate-500">
+                      <p
+                        className={`font-en font-medium text-slate-500 break-safe leading-relaxed ${
+                          currentCard.english.length > 80 ? 'text-xs sm:text-sm' : 'text-sm'
+                        }`}
+                      >
                         {currentCard.english}
                       </p>
+                      <div className="flex flex-wrap justify-center">
+                        <SpeakButton text={currentCard.english} size="sm" showSlow />
+                      </div>
 
                       {currentCard.exampleEn && (
-                        <div className="rounded-xl bg-slate-50 p-3.5 text-right space-y-1.5">
-                          <p className="font-en text-sm font-medium text-slate-800 text-left">
+                        <div className="rounded-xl bg-slate-50 p-3 sm:p-3.5 text-right space-y-1.5 min-w-0">
+                          <p className="font-en text-xs sm:text-sm font-medium text-slate-800 text-left leading-relaxed break-safe">
                             {currentCard.exampleEn}
                           </p>
                           {currentCard.exampleAr && (
-                            <p className="text-xs text-slate-600">{currentCard.exampleAr}</p>
+                            <p className="text-xs text-slate-600 leading-relaxed break-safe">
+                              {currentCard.exampleAr}
+                            </p>
                           )}
-                          <div className="pt-1">
+                          <div className="pt-1 flex flex-wrap justify-start">
                             <SpeakButton
                               text={currentCard.exampleEn}
                               size="sm"
@@ -909,11 +954,13 @@ export function SavedCollectionView({
                       )}
 
                       {currentCard.noteAr && (
-                        <p className="text-xs text-slate-600">ملاحظة: {currentCard.noteAr}</p>
+                        <p className="text-xs text-slate-600 leading-relaxed break-safe">
+                          ملاحظة: {currentCard.noteAr}
+                        </p>
                       )}
                     </div>
 
-                    <p className="border-t border-slate-100 pt-4 text-center text-xs text-slate-500">
+                    <p className="border-t border-slate-100 pt-3 text-center text-xs text-slate-500">
                       اضغط للعودة إلى النص الإنجليزي
                     </p>
                   </div>

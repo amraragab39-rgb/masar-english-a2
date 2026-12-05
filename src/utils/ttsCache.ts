@@ -1,7 +1,7 @@
 const DB_NAME = 'masar_tts_cache_v1';
 const DB_VERSION = 1;
 const STORE_NAME = 'tts_clips';
-const MAX_CACHED_CLIPS = 200;
+const MAX_CACHED_CLIPS = 300;
 
 export interface CachedTtsClip {
   key: string; // text + voice + model

@@ -13,8 +13,10 @@ const CLIENT_MODEL_FALLBACK_CHAIN = [
 
 const CLIENT_PREFERRED_TTS_MODELS = [
   'gemini-3.8-flash-lite-tts',
-  'gemini-3.8-flash-tts',
   'gemini-3.5-flash-lite-tts',
+  'gemini-3.1-flash-lite-tts',
+  'gemini-2.5-flash-lite-preview-tts',
+  'gemini-3.8-flash-tts',
   'gemini-3.5-flash-tts',
   'gemini-2.5-flash-preview-tts',
   'gemini-2.5-pro-preview-tts',
@@ -323,11 +325,17 @@ async function generateWithUserKey(
         const msg = data?.error?.message || `HTTP ${res.status}`;
         const grpcStatus = data?.error?.status;
 
+        const isUnsupportedModalityError =
+          res.status === 400 &&
+          /audio.*not supported|video.*not supported|modality.*not supported|file_?uri.*not supported|youtube.*not supported/i.test(
+            msg
+          );
+
         // Fail fast on auth / invalid key / bad request errors
         if (
           res.status === 401 ||
           res.status === 403 ||
-          (res.status === 400 && !/audio.*not supported|modality.*not supported/i.test(msg))
+          (res.status === 400 && !isUnsupportedModalityError)
         ) {
           throw new Error(formatClientGeminiError(msg, res.status));
         }
@@ -336,10 +344,7 @@ async function generateWithUserKey(
           verifiedClientModel = null;
         }
 
-        if (
-          isModelUnavailableError(msg) ||
-          (res.status === 400 && /audio.*not supported|modality.*not supported/i.test(msg))
-        ) {
+        if (isModelUnavailableError(msg) || isUnsupportedModalityError) {
           excludedClientGeneralModels.add(model);
           const suggested = extractSuggestedModel(msg);
           if (suggested && !tried.has(suggested) && !queue.includes(suggested)) {
@@ -916,6 +921,295 @@ export async function callUserGeminiYoutubeChunk(
   };
 }
 
+function formatSegmentTime(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  const mm = String(mins).padStart(2, '0');
+  const ss = String(secs).padStart(2, '0');
+  return hrs > 0 ? `${hrs}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function normalizeDedupeSentenceKey(english: string): string {
+  return english
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function splitFallbackEnglishSentences(rawText: string): string[] {
+  const cleaned = rawText.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return [];
+  const protectedText = cleaned.replace(
+    /\b(Mr|Mrs|Ms|Dr|Prof|St|Sr|Jr|vs|e\.g|i\.e)\./gi,
+    '$1<DOT>'
+  );
+  const parts = protectedText
+    .split(/(?<=[.!?])\s+/)
+    .map((p) => p.replace(/<DOT>/g, '.').trim())
+    .filter((p) => p.length > 0);
+  return parts.length > 0 ? parts : [cleaned];
+}
+
+function formatYoutubeDirectUrlError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : '';
+  if (/مفتاح|الحصة|quota|API key/i.test(raw)) {
+    return raw;
+  }
+  if (
+    /private|unavailable|age|restricted|forbidden|permission|cannot access|not found|inaccessible|invalid argument|400|403|404/i.test(
+      raw
+    )
+  ) {
+    return 'تعذّر على Gemini الوصول إلى فيديو يوتيوب هذا (قد يكون الفيديو خاصاً أو مقيّداً بالعمر أو غير متاح). يمكنك فتح «Show transcript» في يوتيوب ولصق النص يدوياً أدناه.';
+  }
+  return raw || 'تعذّر تفريغ الفيديو مباشرة بـ Gemini. يمكنك فتح «Show transcript» في يوتيوب ولصق النص يدوياً أدناه.';
+}
+
+/**
+ * Direct browser-side YouTube video transcription fallback via Gemini (`fileData.fileUri`).
+ * - Sends the public YouTube URL directly to Gemini using the visitor's own API key.
+ * - For videos longer than 10 minutes (or unknown duration), requests ~10-minute windows
+ *   and merges/deduplicates sentences seamlessly.
+ * - Produces clean English sentences with Arabic translations.
+ */
+export async function callUserGeminiYoutubeDirectUrl(params: {
+  apiKey: string;
+  videoId: string;
+  durationSeconds?: number | null;
+  isCancelled?: () => boolean;
+  onProgress?: (info: {
+    currentSegment: number;
+    totalSegments: number | null;
+    startSec: number;
+    endSec: number | null;
+    sentencesSoFar: number;
+  }) => void;
+  onRetryStatus?: (messageAr: string) => void;
+}): Promise<{
+  sentences: Array<{ english: string; arabic: string }>;
+  model: string;
+  processedSegments: number;
+  totalSegments: number;
+  coveredSeconds?: number;
+  isComplete: boolean;
+  cancelledEarly: boolean;
+}> {
+  const { apiKey, videoId, durationSeconds, isCancelled, onProgress, onRetryStatus } = params;
+  const cleanVideoId = videoId.trim();
+  const videoUrl = `https://www.youtube.com/watch?v=${cleanVideoId}`;
+  const SEGMENT_SECONDS = 600; // ~10-minute windows for long videos
+  const MAX_SEGMENTS = 12; // Up to 2 hours
+
+  const hasKnownDuration =
+    typeof durationSeconds === 'number' && Number.isFinite(durationSeconds) && durationSeconds > 0;
+  const isSinglePassShort = hasKnownDuration && durationSeconds <= SEGMENT_SECONDS;
+  const plannedTotalSegments = hasKnownDuration
+    ? Math.min(MAX_SEGMENTS, Math.max(1, Math.ceil(durationSeconds / SEGMENT_SECONDS)))
+    : null;
+
+  const merged: Array<{ english: string; arabic: string }> = [];
+  const seenKeys = new Set<string>();
+  let usedModel = verifiedClientModel ?? CLIENT_MODEL_FALLBACK_CHAIN[0];
+  let processedSegments = 0;
+  let coveredSeconds = 0;
+  let reachedEndNaturally = false;
+  let cancelledEarly = false;
+  let firstError: unknown = null;
+
+  const appendUnique = (items: Array<{ english: string; arabic: string }>): number => {
+    let added = 0;
+    for (const item of items) {
+      const english = item.english.replace(/\s+/g, ' ').trim();
+      const arabic = item.arabic.replace(/\s+/g, ' ').trim();
+      if (!english) continue;
+      const key = normalizeDedupeSentenceKey(english);
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      merged.push({ english, arabic });
+      added += 1;
+    }
+    return added;
+  };
+
+  const maxIterations = plannedTotalSegments ?? MAX_SEGMENTS;
+
+  for (let segIdx = 0; segIdx < maxIterations; segIdx += 1) {
+    if (isCancelled?.()) {
+      cancelledEarly = true;
+      break;
+    }
+
+    const startSec = segIdx * SEGMENT_SECONDS;
+    const endSec = isSinglePassShort
+      ? Math.ceil(durationSeconds!)
+      : hasKnownDuration
+        ? Math.min(Math.ceil(durationSeconds!), startSec + SEGMENT_SECONDS)
+        : startSec + SEGMENT_SECONDS;
+
+    onProgress?.({
+      currentSegment: segIdx + 1,
+      totalSegments: plannedTotalSegments,
+      startSec,
+      endSec: isSinglePassShort ? null : endSec,
+      sentencesSoFar: merged.length,
+    });
+
+    const rangeText = isSinglePassShort
+      ? 'the entire YouTube video from start to finish'
+      : `the segment from ${formatSegmentTime(startSec)} (${startSec}s) to ${formatSegmentTime(endSec)} (${endSec}s)`;
+
+    const instruction = [
+      `Listen carefully to this public YouTube video and transcribe ALL spoken English in ${rangeText} verbatim, with accurate punctuation and capitalization.`,
+      'Do NOT summarize, paraphrase, or skip spoken sentences.',
+      'Split the English transcript into clean, complete individual sentences.',
+      'For each English sentence, provide a clear, natural Modern Standard Arabic translation suitable for an A2-B1 English learner.',
+      'If the video has already ended before this time window (or there is no spoken English remaining after this segment), set "reachedVideoEnd" to true.',
+      'If the entire video finishes within this segment, set "reachedVideoEnd" to true.',
+      'Return ONLY valid JSON matching the schema.',
+    ].join('\n');
+
+    const filePart: Record<string, unknown> = {
+      fileData: {
+        fileUri: videoUrl,
+        mimeType: 'video/mp4',
+      },
+    };
+    if (!isSinglePassShort) {
+      filePart.videoMetadata = {
+        startOffset: `${startSec}s`,
+        endOffset: `${endSec}s`,
+      };
+    }
+
+    try {
+      const { text, model } = await generateWithUserKey(
+        apiKey,
+        () => ({
+          contents: [
+            {
+              role: 'user',
+              parts: [filePart, { text: instruction }],
+            },
+          ],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: 'OBJECT',
+              properties: {
+                reachedVideoEnd: { type: 'BOOLEAN' },
+                fullTranscript: { type: 'STRING' },
+                sentences: {
+                  type: 'ARRAY',
+                  items: {
+                    type: 'OBJECT',
+                    properties: {
+                      english: { type: 'STRING' },
+                      arabic: { type: 'STRING' },
+                    },
+                    required: ['english', 'arabic'],
+                  },
+                },
+              },
+              required: ['sentences'],
+            },
+          },
+        }),
+        { onRetryStatus }
+      );
+
+      usedModel = model;
+      const parsed = JSON.parse(stripJsonCodeFences(text)) as {
+        reachedVideoEnd?: boolean;
+        fullTranscript?: string;
+        sentences?: Array<{ english?: string; arabic?: string }>;
+      };
+
+      let segmentSentences = (Array.isArray(parsed?.sentences) ? parsed.sentences : [])
+        .map((s) => ({
+          english: typeof s?.english === 'string' ? s.english.trim() : '',
+          arabic: typeof s?.arabic === 'string' ? s.arabic.trim() : '',
+        }))
+        .filter((s) => s.english.length > 0);
+
+      // Fallback if model placed raw text in fullTranscript instead of sentences array
+      if (
+        segmentSentences.length === 0 &&
+        typeof parsed?.fullTranscript === 'string' &&
+        parsed.fullTranscript.trim()
+      ) {
+        const split = splitFallbackEnglishSentences(parsed.fullTranscript);
+        segmentSentences = split.map((english) => ({ english, arabic: '' }));
+      }
+
+      // Translate any sentences that came back without Arabic translations
+      const missingArIndices: number[] = [];
+      const missingEnTexts: string[] = [];
+      segmentSentences.forEach((s, idx) => {
+        if (!s.arabic && s.english) {
+          missingArIndices.push(idx);
+          missingEnTexts.push(s.english);
+        }
+      });
+      if (missingEnTexts.length > 0 && !isCancelled?.()) {
+        try {
+          const tr = await callUserGeminiTranslateSentences(apiKey, missingEnTexts, onRetryStatus);
+          tr.translations.forEach((arabic, idx) => {
+            const targetIdx = missingArIndices[idx];
+            if (typeof arabic === 'string' && arabic.trim() && segmentSentences[targetIdx]) {
+              segmentSentences[targetIdx].arabic = arabic.trim();
+            }
+          });
+        } catch {
+          // Keep English sentences even if supplementary translation fails
+        }
+      }
+
+      const newlyAdded = appendUnique(segmentSentences);
+      processedSegments += 1;
+      coveredSeconds = Math.max(coveredSeconds, endSec);
+
+      if (
+        isSinglePassShort ||
+        Boolean(parsed?.reachedVideoEnd) ||
+        (hasKnownDuration && endSec >= durationSeconds!) ||
+        newlyAdded === 0
+      ) {
+        reachedEndNaturally = true;
+        break;
+      }
+    } catch (err) {
+      if (processedSegments === 0) {
+        firstError = err;
+      }
+      break;
+    }
+  }
+
+  if (merged.length === 0) {
+    throw new Error(formatYoutubeDirectUrlError(firstError));
+  }
+
+  const totalSegments = plannedTotalSegments ?? Math.max(processedSegments, 1);
+  const isComplete =
+    !cancelledEarly &&
+    (isSinglePassShort ||
+      reachedEndNaturally ||
+      (hasKnownDuration && coveredSeconds >= durationSeconds!));
+
+  return {
+    sentences: merged,
+    model: usedModel,
+    processedSegments: Math.max(1, processedSegments),
+    totalSegments,
+    coveredSeconds: coveredSeconds > 0 ? coveredSeconds : undefined,
+    isComplete,
+    cancelledEarly,
+  };
+}
+
 // ==================== 5. CUSTOM WORD / SENTENCE AUTO-FILL ====================
 
 export async function callUserGeminiAutoFillItem(
@@ -1032,141 +1326,169 @@ export async function callUserGeminiDailyStory(
       ? `The learner has these saved review words due today: ${dueWords.map((w) => `"${w}"`).join(', ')}. Naturally weave at least 2–3 of them (or more if they fit smoothly) into the story without forcing awkward phrasing, and list the ones you actually used in "wovenWords".`
       : 'No saved review words were supplied today, so return an empty array [] for "wovenWords".';
 
-  const prompt = [
-    `Write an original, engaging English short story for an Arabic-speaking learner on date ${params.dateKey}.`,
-    `Target CEFR Level: ${levelStorySpec[learnerLevel]}`,
-    `Topic: ${params.topicEn} (${params.topicHint}).`,
-    'Length: STRICTLY between 120 and 180 English words in total across all sentences (about 8 to 13 sentences).',
-    dueWordsLine,
-    '',
-    'Return valid JSON matching the schema with:',
-    '- "titleEn": Short, inviting English story title.',
-    '- "titleAr": Natural Modern Standard Arabic translation of the title.',
-    '- "sentences": Array of sequential story sentences. Each item has ONE complete English sentence in "english" and its natural, fluent Arabic translation in "arabic".',
-    '- "keyWords": 6 to 10 important English words or short expressions that actually appear in the story (appropriate for the chosen CEFR level). Each item has "english", "arabic" (clear Arabic meaning), "exampleEn" (short sentence or context from the story), and "noteAr" (brief Arabic pronunciation or usage tip).',
-    '- "wovenWords": Array of strings listing only the due saved words from the prompt that actually appear in the story.',
-  ].join('\n');
+  const buildStoryPrompt = (extraLengthNote?: string) =>
+    [
+      `Write an original, engaging English short story for an Arabic-speaking learner on date ${params.dateKey}.`,
+      `Target CEFR Level: ${levelStorySpec[learnerLevel]}`,
+      `Topic: ${params.topicEn} (${params.topicHint}).`,
+      'Length: STRICTLY between 120 and 180 English words in total across all sentences (about 9 to 14 complete sentences). Do NOT write fewer than 120 English words.',
+      extraLengthNote ?? '',
+      dueWordsLine,
+      '',
+      'Return valid JSON matching the schema with:',
+      '- "titleEn": Short, inviting English story title.',
+      '- "titleAr": Natural Modern Standard Arabic translation of the title.',
+      '- "sentences": Array of sequential story sentences totaling 120–180 English words. Each item has ONE complete English sentence in "english" and its natural, fluent Arabic translation in "arabic".',
+      '- "keyWords": 6 to 10 important English words or short expressions that actually appear in the story (appropriate for the chosen CEFR level). Each item has "english", "arabic" (clear Arabic meaning), "exampleEn" (short sentence or context from the story), and "noteAr" (brief Arabic pronunciation or usage tip).',
+      '- "wovenWords": Array of strings listing only the due saved words from the prompt that actually appear in the story.',
+    ]
+      .filter(Boolean)
+      .join('\n');
 
-  const { text, model } = await generateWithUserKey(
-    apiKey,
-    () => ({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: 'OBJECT',
-          properties: {
-            titleEn: { type: 'STRING' },
-            titleAr: { type: 'STRING' },
-            sentences: {
-              type: 'ARRAY',
-              items: {
-                type: 'OBJECT',
-                properties: {
-                  english: { type: 'STRING' },
-                  arabic: { type: 'STRING' },
+  const requestDailyStoryOnce = async (extraLengthNote?: string) => {
+    const prompt = buildStoryPrompt(extraLengthNote);
+    const { text, model } = await generateWithUserKey(
+      apiKey,
+      () => ({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: 'OBJECT',
+            properties: {
+              titleEn: { type: 'STRING' },
+              titleAr: { type: 'STRING' },
+              sentences: {
+                type: 'ARRAY',
+                items: {
+                  type: 'OBJECT',
+                  properties: {
+                    english: { type: 'STRING' },
+                    arabic: { type: 'STRING' },
+                  },
+                  required: ['english', 'arabic'],
                 },
-                required: ['english', 'arabic'],
+              },
+              keyWords: {
+                type: 'ARRAY',
+                items: {
+                  type: 'OBJECT',
+                  properties: {
+                    english: { type: 'STRING' },
+                    arabic: { type: 'STRING' },
+                    exampleEn: { type: 'STRING' },
+                    noteAr: { type: 'STRING' },
+                  },
+                  required: ['english', 'arabic'],
+                },
+              },
+              wovenWords: {
+                type: 'ARRAY',
+                items: { type: 'STRING' },
               },
             },
-            keyWords: {
-              type: 'ARRAY',
-              items: {
-                type: 'OBJECT',
-                properties: {
-                  english: { type: 'STRING' },
-                  arabic: { type: 'STRING' },
-                  exampleEn: { type: 'STRING' },
-                  noteAr: { type: 'STRING' },
-                },
-                required: ['english', 'arabic'],
-              },
-            },
-            wovenWords: {
-              type: 'ARRAY',
-              items: { type: 'STRING' },
-            },
+            required: ['titleEn', 'titleAr', 'sentences', 'keyWords', 'wovenWords'],
           },
-          required: ['titleEn', 'titleAr', 'sentences', 'keyWords', 'wovenWords'],
         },
-      },
-    }),
-    { onRetryStatus }
-  );
+      }),
+      { onRetryStatus }
+    );
 
-  const parsed = JSON.parse(stripJsonCodeFences(text)) as {
-    titleEn?: unknown;
-    titleAr?: unknown;
-    sentences?: Array<{ english?: unknown; arabic?: unknown }>;
-    keyWords?: Array<{
-      english?: unknown;
-      arabic?: unknown;
-      exampleEn?: unknown;
-      noteAr?: unknown;
-    }>;
-    wovenWords?: unknown;
+    const parsed = JSON.parse(stripJsonCodeFences(text)) as {
+      titleEn?: unknown;
+      titleAr?: unknown;
+      sentences?: Array<{ english?: unknown; arabic?: unknown }>;
+      keyWords?: Array<{
+        english?: unknown;
+        arabic?: unknown;
+        exampleEn?: unknown;
+        noteAr?: unknown;
+      }>;
+      wovenWords?: unknown;
+    };
+
+    const titleEn = typeof parsed?.titleEn === 'string' ? parsed.titleEn.trim() : '';
+    const titleAr = typeof parsed?.titleAr === 'string' ? parsed.titleAr.trim() : '';
+
+    const sentences = Array.isArray(parsed?.sentences)
+      ? parsed.sentences
+          .map((s) => ({
+            english: typeof s?.english === 'string' ? s.english.trim() : '',
+            arabic: typeof s?.arabic === 'string' ? s.arabic.trim() : '',
+          }))
+          .filter((s) => s.english.length > 0)
+      : [];
+
+    const seenKw = new Set<string>();
+    const keyWords = Array.isArray(parsed?.keyWords)
+      ? parsed.keyWords
+          .map((k) => ({
+            english: typeof k?.english === 'string' ? k.english.trim() : '',
+            arabic: typeof k?.arabic === 'string' ? k.arabic.trim() : '',
+            exampleEn: typeof k?.exampleEn === 'string' ? k.exampleEn.trim() : '',
+            noteAr: typeof k?.noteAr === 'string' ? k.noteAr.trim() : '',
+          }))
+          .filter((k) => {
+            if (!k.english || !k.arabic) return false;
+            const norm = k.english.toLowerCase();
+            if (seenKw.has(norm)) return false;
+            seenKw.add(norm);
+            return true;
+          })
+          .slice(0, 10)
+      : [];
+
+    const fullStoryLower = sentences.map((s) => s.english).join(' ').toLowerCase();
+    const wovenWords = Array.isArray(parsed?.wovenWords)
+      ? parsed.wovenWords
+          .filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
+          .map((w) => w.trim())
+          .filter((w) => fullStoryLower.includes(w.toLowerCase()))
+          .slice(0, 5)
+      : [];
+
+    if (!titleEn || sentences.length === 0) {
+      throw new Error('تعذّر توليد قصة اليوم بشكل كامل. جرّب إعادة المحاولة.');
+    }
+
+    const wordCount = sentences
+      .map((s) => s.english)
+      .join(' ')
+      .split(/\s+/)
+      .filter(Boolean).length;
+
+    return {
+      titleEn,
+      titleAr: titleAr || titleEn,
+      sentences,
+      keyWords,
+      wovenWords,
+      wordCount,
+      level: learnerLevel,
+      model,
+    };
   };
 
-  const titleEn = typeof parsed?.titleEn === 'string' ? parsed.titleEn.trim() : '';
-  const titleAr = typeof parsed?.titleAr === 'string' ? parsed.titleAr.trim() : '';
+  const firstAttempt = await requestDailyStoryOnce();
 
-  const sentences = Array.isArray(parsed?.sentences)
-    ? parsed.sentences
-        .map((s) => ({
-          english: typeof s?.english === 'string' ? s.english.trim() : '',
-          arabic: typeof s?.arabic === 'string' ? s.arabic.trim() : '',
-        }))
-        .filter((s) => s.english.length > 0)
-    : [];
-
-  const seenKw = new Set<string>();
-  const keyWords = Array.isArray(parsed?.keyWords)
-    ? parsed.keyWords
-        .map((k) => ({
-          english: typeof k?.english === 'string' ? k.english.trim() : '',
-          arabic: typeof k?.arabic === 'string' ? k.arabic.trim() : '',
-          exampleEn: typeof k?.exampleEn === 'string' ? k.exampleEn.trim() : '',
-          noteAr: typeof k?.noteAr === 'string' ? k.noteAr.trim() : '',
-        }))
-        .filter((k) => {
-          if (!k.english || !k.arabic) return false;
-          const norm = k.english.toLowerCase();
-          if (seenKw.has(norm)) return false;
-          seenKw.add(norm);
-          return true;
-        })
-        .slice(0, 10)
-    : [];
-
-  const fullStoryLower = sentences.map((s) => s.english).join(' ').toLowerCase();
-  const wovenWords = Array.isArray(parsed?.wovenWords)
-    ? parsed.wovenWords
-        .filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
-        .map((w) => w.trim())
-        .filter((w) => fullStoryLower.includes(w.toLowerCase()))
-        .slice(0, 5)
-    : [];
-
-  if (!titleEn || sentences.length === 0) {
-    throw new Error('تعذّر توليد قصة اليوم بشكل كامل. جرّب إعادة المحاولة.');
+  // Enforce 120–180 word target: if the story came back under 110 words, regenerate ONCE with explicit lengthen instruction
+  if (firstAttempt.wordCount < 110) {
+    try {
+      onRetryStatus?.(
+        'جاءت القصة أقصر من المطلوب — جارٍ إطالتها تلقائياً لتكون بين 120 و180 كلمة...'
+      );
+      const lengthened = await requestDailyStoryOnce(
+        `IMPORTANT LENGTH CORRECTION: Your previous draft was only ${firstAttempt.wordCount} English words, which is TOO SHORT. Write a fuller, richer version of this story that is STRICTLY between 120 and 180 English words (at least 125 words, 10–14 complete sentences). Add clear story details, dialogue, or a satisfying ending while keeping the exact CEFR ${learnerLevel} level, topic, and review words.`
+      );
+      if (lengthened.wordCount >= firstAttempt.wordCount) {
+        return lengthened;
+      }
+    } catch {
+      // Keep the valid first story if the single lengthen retry fails
+    }
   }
 
-  const wordCount = sentences
-    .map((s) => s.english)
-    .join(' ')
-    .split(/\s+/)
-    .filter(Boolean).length;
-
-  return {
-    titleEn,
-    titleAr: titleAr || titleEn,
-    sentences,
-    keyWords,
-    wovenWords,
-    wordCount,
-    level: learnerLevel,
-    model,
-  };
+  return firstAttempt;
 }
 
 // ==================== 5. GEMINI TEXT-TO-SPEECH (BYOK) ====================
@@ -1302,6 +1624,9 @@ async function getVerifiedClientTtsModels(apiKey: string, signal?: AbortSignal):
       const extras = Array.from(available)
         .filter((id) => !ordered.includes(id))
         .sort((a, b) => {
+          const aLite = /lite/i.test(a) ? 0 : 1;
+          const bLite = /lite/i.test(b) ? 0 : 1;
+          if (aLite !== bLite) return aLite - bLite;
           const aFlash = /flash/i.test(a) ? 0 : 1;
           const bFlash = /flash/i.test(b) ? 0 : 1;
           if (aFlash !== bFlash) return aFlash - bFlash;

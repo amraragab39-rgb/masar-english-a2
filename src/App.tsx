@@ -37,11 +37,13 @@ import { SettingsView } from './components/SettingsView';
 import { StudyPlanSection } from './components/StudyPlanSection';
 import { GeminiKeyPromptModal } from './components/GeminiKeyPromptModal';
 import { AuthModal } from './components/AuthModal';
+import { OnboardingModal } from './components/OnboardingModal';
 import { OfflineBanner, PWAInstallButton } from './components/PWAInstallControls';
 import { useCloudAuthSync } from './hooks/useCloudAuthSync';
 import { getUserDisplayLabel, getUserInitials } from './utils/firebase';
 import {
   dismissTtsFallbackNotice,
+  prefetchEnglishTtsItems,
   stopSpeaking,
   subscribeTtsFallbackNotice,
 } from './utils/speech';
@@ -63,6 +65,11 @@ import {
   removeUserGeminiApiKey,
   saveUserGeminiApiKey,
 } from './utils/userGemini';
+import {
+  markOnboardingCompleted,
+  shouldShowFirstRunOnboarding,
+} from './utils/onboarding';
+import { FEEDBACK_FORM_URL } from './utils/feedback';
 
 export default function App() {
   const store = useLearningStore();
@@ -85,6 +92,9 @@ export default function App() {
   const [isAccountMenuOpen, setIsAccountMenuOpen] = useState(false);
   const [headerAvatarFailed, setHeaderAvatarFailed] = useState(false);
   const [ttsFallbackNotice, setTtsFallbackNotice] = useState<string | null>(null);
+  const [isOnboardingOpen, setIsOnboardingOpen] = useState<boolean>(() =>
+    shouldShowFirstRunOnboarding()
+  );
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
 
   const syncBundle = useMemo(
@@ -234,6 +244,94 @@ export default function App() {
     unit: dailyStudyPlan.nextLesson.unit,
     skill:
       SKILL_META.find((s) => s.key === dailyStudyPlan.nextLesson.skillKey) ?? SKILL_META[0],
+  };
+
+  // App-load background TTS warmup: warm today's Daily Story (if generated), today's plan lesson's first sentences, and due-review items
+  const appWarmupTexts = useMemo(() => {
+    const items: string[] = [];
+
+    // 1. Today's Daily Story sentences (if already generated/cached)
+    if (todayCachedStory) {
+      for (const s of todayCachedStory.sentences) {
+        if (s.english) items.push(s.english);
+      }
+    }
+
+    // 2. Today's study-plan next lesson's first playable sentences
+    const nextUnit = dailyStudyPlan.nextLesson.unit;
+    const nextSkill = dailyStudyPlan.nextLesson.skillKey;
+    if (nextSkill === 'vocabulary') {
+      for (const v of nextUnit.vocabulary.slice(0, 8)) {
+        items.push(v.english);
+        if (v.exampleEn) items.push(v.exampleEn);
+      }
+    } else if (nextSkill === 'listening') {
+      for (const l of nextUnit.listening.slice(0, 10)) {
+        items.push(l.english);
+      }
+    } else if (nextSkill === 'reading') {
+      for (const r of nextUnit.reading.sentences.slice(0, 12)) {
+        items.push(r.english);
+      }
+    } else if (nextSkill === 'writing') {
+      for (const w of nextUnit.writing.slice(0, 8)) {
+        items.push(w.modelAnswerEn);
+      }
+    } else {
+      for (const sp of nextUnit.speaking.slice(0, 10)) {
+        items.push(sp.english);
+      }
+    }
+
+    // 3. Today's due-review items
+    for (const due of store.dueItems.slice(0, 20)) {
+      if (due.english) items.push(due.english);
+    }
+
+    return items;
+  }, [
+    todayCachedStory,
+    dailyStudyPlan.nextLesson.unit,
+    dailyStudyPlan.nextLesson.skillKey,
+    store.dueItems,
+  ]);
+
+  const appWarmupKey = useMemo(() => appWarmupTexts.join('\n'), [appWarmupTexts]);
+
+  useEffect(() => {
+    if (!store.geminiTtsEnabled || !userApiKey || !appWarmupKey) return;
+    const list = appWarmupKey.split('\n').filter(Boolean);
+    if (list.length === 0) return;
+
+    const cancel = prefetchEnglishTtsItems(list, {
+      maxItems: 60,
+      concurrency: 3,
+    });
+
+    return () => {
+      cancel();
+    };
+  }, [store.geminiTtsEnabled, store.geminiTtsVoice, userApiKey, appWarmupKey]);
+
+  const handleFinishOnboarding = (result: {
+    level: CEFRLevel;
+    studyGoal: typeof store.studyGoal;
+    dailyMinutes: typeof store.dailyMinutes;
+  }) => {
+    markOnboardingCompleted();
+    store.completePlanSetup(
+      {
+        level: result.level,
+        studyGoal: result.studyGoal,
+        dailyMinutes: result.dailyMinutes,
+      },
+      true
+    );
+    setIsOnboardingOpen(false);
+    setNavSection('units');
+    setSelectedUnitId(null);
+    setIsDailyStoryOpen(false);
+    store.showToast('أهلاً بك في مسار! خطتك اليومية جاهزة الآن.', 'teal');
   };
 
   const handleSelectStudyPlanTask = (task: StudyPlanTask) => {
@@ -989,6 +1087,18 @@ export default function App() {
                 })}
               </div>
             </section>
+
+            {/* Subtle Home Footer Feedback Link */}
+            <footer className="pt-2 pb-4 text-center">
+              <a
+                href={FEEDBACK_FORM_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-teal-700 transition-colors"
+              >
+                <span>💬 إرسال ملاحظة أو الإبلاغ عن مشكلة</span>
+              </a>
+            </footer>
           </div>
         ) : navSection === 'saved' ? (
           <SavedCollectionView
@@ -1160,6 +1270,19 @@ export default function App() {
         onRequestApiKey={openKeyPromptModal}
         onClose={() => setIsAddModalOpen(false)}
         onAdd={store.addCustomItem}
+      />
+
+      {/* First-Run Guided Onboarding (brand-new visitors only) */}
+      <OnboardingModal
+        isOpen={isOnboardingOpen}
+        currentLevel={store.learnerLevel}
+        currentStudyGoal={store.studyGoal}
+        currentDailyMinutes={store.dailyMinutes}
+        placementResult={store.placementResult}
+        userApiKey={userApiKey}
+        onOpenPlacementTest={() => setIsPlacementModalOpen(true)}
+        onSaveUserApiKey={handleSaveUserApiKey}
+        onFinish={handleFinishOnboarding}
       />
 
       {/* Placement Test & Level Selection Modal */}
